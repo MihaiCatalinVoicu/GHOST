@@ -1,0 +1,2822 @@
+diff --git a/ghost/android/app/src/lab/kotlin/org/ghost/app/LocalMeshService.kt b/ghost/android/app/src/lab/kotlin/org/ghost/app/LocalMeshService.kt
+index c09049ef6641ac90aa90810f301b6e33200c7650..d038b45d9f01a70dabe0742d003bff230ec31c1f 100644
+--- a/ghost/android/app/src/lab/kotlin/org/ghost/app/LocalMeshService.kt
++++ b/ghost/android/app/src/lab/kotlin/org/ghost/app/LocalMeshService.kt
+@@ -223,12 +223,20 @@ internal class LocalMeshService(
+             return false
+         }
+         val peer = book.peer(contactId)
+-        if (book.own(contactId) == null || peer == null) {
++        val own = book.own(contactId)
++        if (own == null || peer == null) {
++            own?.clear()
++            state = State.UNAVAILABLE
++            return false
++        }
++        val role = unsignedCompare(own.public.deviceId, peer.deviceId)
++        own.clear()
++        if (role == 0) {
+             state = State.UNAVAILABLE
+             return false
+         }
+         return try {
+-            val adapter = WifiAwareAdapter(context,
++            val adapter = WifiAwareAdapter(context, role < 0,
+                 { link -> offerHandshake(contactId, link, generation, peer.deviceId) },
+                 { stopIfCurrent(generation) })
+             val next = LocalTransportController(adapter)
+@@ -296,7 +304,9 @@ internal class LocalMeshService(
+                 network == candidate.network && endpoint == candidate.peer
+             }
+             link = if (initiator) {
+-                val connected = LocalLink.connect(candidate.network, candidate.peer, authorizer)
++                val connected = LocalLink.connect(candidate.network, candidate.peer, authorizer) {
++                    generation == lifecycleGeneration.get() && state == State.AUTHENTICATING
++                }
+                 holder.onClose { connected.close() }
+                 connected
+             } else {
+@@ -744,7 +754,9 @@ internal class LocalMeshService(
+             PackageManager.PERMISSION_GRANTED
+         val location = Build.VERSION.SDK_INT < 29 || context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) ==
+             PackageManager.PERMISSION_GRANTED
+-        return nearby && location
++        val localNetwork = Build.VERSION.SDK_INT < 37 ||
++            context.checkSelfPermission("android.permission.ACCESS_LOCAL_NETWORK") == PackageManager.PERMISSION_GRANTED
++        return nearby && location && localNetwork
+     }
+ 
+     private fun unsignedCompare(a: ByteArray, b: ByteArray): Int {
+diff --git a/ghost/android/app/src/lab/kotlin/org/ghost/app/MeshDeviceBook.kt b/ghost/android/app/src/lab/kotlin/org/ghost/app/MeshDeviceBook.kt
+index e4cd1f8ec112fa51d7b6cef0acc50ca5ec4d90e8..44730fce26badb8ed0c49fb8bf8d8cd9aea9f103 100644
+--- a/ghost/android/app/src/lab/kotlin/org/ghost/app/MeshDeviceBook.kt
++++ b/ghost/android/app/src/lab/kotlin/org/ghost/app/MeshDeviceBook.kt
+@@ -6,7 +6,6 @@ import org.ghost.identity.Ed25519KeyPair
+ import org.ghost.identity.IdentityManager
+ import org.ghost.identity.NoBackupFileSecretStore
+ import org.ghost.mesh.store.GrantRecord
+-import org.ghost.mesh.store.MeshPolicy
+ import org.ghost.mesh.store.MeshStore
+ import org.ghost.mesh.store.VerifiedDevice
+ import org.ghost.storage.SqlExecutor
+@@ -71,20 +70,6 @@ internal class MeshDeviceBook(
+         }
+     }
+ 
+-    /** Registers only a device whose QR record matches the already verified DM contact. */
+-    fun registerPeer(contactId: ByteArray, device: MeshDevice) {
+-        val sql = database() ?: throw IllegalStateException("database is locked")
+-        val expected = crypto.deviceId(device.identityPublic, device.rolePublic, device.epoch)
+-        require(expected != null && MessageDigest.isEqual(expected, device.deviceId)) { "invalid device binding" }
+-        val own = own(contactId) ?: throw IllegalStateException("own MESH device is unavailable")
+-        try {
+-            store.verifyDevice(sql, VerifiedDevice(contactId, device.deviceId, device.identityPublic,
+-                device.rolePublic, device.epoch, fingerprint(device)), own.public.deviceId)
+-        } finally {
+-            own.clear()
+-        }
+-    }
+-
+     /** Creates a directional one-hour grant; forwarding scopes can name the independently chosen destination. */
+     fun prepareGrant(contactId: ByteArray, now: Long,
+         operation: MeshGrantData.Operation = MeshGrantData.Operation.COMMUNICATE,
+@@ -100,8 +85,8 @@ internal class MeshDeviceBook(
+                 MeshGrantData.Operation.COMMUNICATE, MeshGrantData.Operation.GATEWAY -> 0
+                 MeshGrantData.Operation.FORWARD -> 2
+             }
+-            val epoch = store.nextGrantEpoch(database() ?: return null, own.public.rolePublic, peer.rolePublic, now)
+-                ?: return null
++            val epoch = store.nextGrantEpoch(database() ?: return null, own.public.rolePublic, peer.rolePublic,
++                operation.recordOperation, now) ?: return null
+             val unsigned = MeshGrantData(id, epoch, own.public.rolePublic, peer.rolePublic,
+                 own.public.deviceId, peer.deviceId, operation, sortedScopes(scopes),
+                 now, now + 3_600, 16 * 1_048_576, 4_096, 1_048_576, hopLimit, nonce)
+@@ -115,43 +100,44 @@ internal class MeshDeviceBook(
+         }
+     }
+ 
+-    /** Verifies and stores the peer's grant; identity, devices, operation, scope and epoch must match. */
+-    fun acceptGrant(contactId: ByteArray, encoded: ByteArray, now: Long,
+-        suppliedOwnScopes: List<ByteArray>? = null): Boolean {
+-        return runCatching {
+-            val grant = MeshGrantData.parse(encoded)
+-            val peer = peer(contactId) ?: return false
+-            val own = own(contactId) ?: return false
+-            try {
+-                val sql = database() ?: return false
+-                val policy = store.policy(sql)
+-                val expectedScopes = suppliedOwnScopes ?: messaging.ownLocalScopes()
+-                val issuerRole = grant.issuer.contentEquals(peer.rolePublic)
+-                val recipientRole = grant.recipient.contentEquals(own.public.rolePublic)
+-                val issuerDevice = grant.issuerDevice.contentEquals(peer.deviceId)
+-                val recipientDevice = grant.recipientDevice.contentEquals(own.public.deviceId)
+-                val same = issuerRole && recipientRole && issuerDevice && recipientDevice
++    /** Validates the QR binding and optional signed grant before atomically publishing the pairing. */
++    fun acceptPairing(contactId: ByteArray, peer: MeshDevice, encoded: ByteArray?, now: Long): Boolean {
++        val sql = database() ?: return false
++        val expected = crypto.deviceId(peer.identityPublic, peer.rolePublic, peer.epoch) ?: return false
++        if (!MessageDigest.isEqual(expected, peer.deviceId)) return false
++        val own = own(contactId) ?: return false
++        try {
++            val grant = encoded?.let(MeshGrantData::parse)
++            val ownScopes = if (grant == null) emptyList() else messaging.ownLocalScopes()
++            if (grant != null) {
++                val same = grant.issuer.contentEquals(peer.rolePublic) &&
++                    grant.recipient.contentEquals(own.public.rolePublic) &&
++                    grant.issuerDevice.contentEquals(peer.deviceId) &&
++                    grant.recipientDevice.contentEquals(own.public.deviceId)
+                 val scopeAllowed = when (grant.operation) {
+-                    MeshGrantData.Operation.COMMUNICATE -> grant.hopLimit == 0 && grant.scope.size == 2 &&
+-                        grant.scope.zip(sortedScopes(expectedScopes)).all { (a, b) -> a.contentEquals(b) }
+-                    MeshGrantData.Operation.FORWARD -> policy.mode != MeshPolicy.Mode.OFF && policy.forwarding &&
+-                        policy.clockTrusted && grant.hopLimit in 1..3 && grant.scope.isNotEmpty()
+-                    MeshGrantData.Operation.GATEWAY -> policy.mode == MeshPolicy.Mode.HYBRID && policy.gateway &&
+-                        policy.clockTrusted && grant.hopLimit == 0 && grant.scope.isNotEmpty()
++                    MeshGrantData.Operation.COMMUNICATE -> grant.hopLimit == 0 &&
++                        ownScopes.size == 2 && grant.scope.size == 2 &&
++                        grant.scope.zip(sortedScopes(ownScopes)).all { (a, b) -> a.contentEquals(b) }
++                    MeshGrantData.Operation.FORWARD -> grant.hopLimit in 1..3 && grant.scope.isNotEmpty()
++                    MeshGrantData.Operation.GATEWAY -> grant.hopLimit == 0 && grant.scope.isNotEmpty()
+                 }
+                 if (!same || !scopeAllowed) return false
+-                val previousEpoch = store.grantEpoch(sql, grant.issuer, grant.recipient)
+-                val verified = crypto.verifyGrant(encoded, now, previousEpoch)
+-                // Even an expired verdict advances local time; rollback cannot resurrect the grant later.
+-                if (!store.noteGrantUse(sql, now) || !verified) return false
+-                if (!store.acceptGrant(sql, record(grant), grant.issuer, grant.recipient, now)) return false
+-                true
+-            } finally {
+-                own.clear()
++                val previous = store.grantEpoch(sql, grant.issuer, grant.recipient)
++                if (!crypto.verifyGrant(requireNotNull(encoded), now, previous)) {
++                    store.noteGrantUse(sql, now)
++                    return false
++                }
+             }
+-        }.getOrDefault(false)
++            return store.acceptPairing(sql, verifiedRecord(contactId, peer), verifiedRecord(contactId, own.public),
++                grant?.let(::record), now)
++        } finally {
++            own.clear()
++        }
+     }
+ 
++    private fun verifiedRecord(contactId: ByteArray, device: MeshDevice) =
++        VerifiedDevice(contactId, device.deviceId, device.identityPublic, device.rolePublic, device.epoch, fingerprint(device))
++
+     fun grant(sql: SqlExecutor, issuer: ByteArray, recipient: ByteArray, now: Long): MeshGrantData? {
+         if (!store.noteGrantUse(sql, now)) return null
+         val encoded = store.grantBetween(sql, issuer, recipient, now) ?: return null
+@@ -189,12 +175,15 @@ internal class MeshDeviceBook(
+         scope: ByteArray, now: Long): MeshGrantData? =
+         forwardGrants(sql, issuer, recipient, now).firstOrNull { it.permits(scope) }
+ 
+-    private fun record(grant: MeshGrantData) = GrantRecord(grant.id, grant.epoch, grant.issuerDevice,
+-        grant.recipientDevice, when (grant.operation) {
++    private val MeshGrantData.Operation.recordOperation: GrantRecord.Operation
++        get() = when (this) {
+             MeshGrantData.Operation.COMMUNICATE -> GrantRecord.Operation.COMMUNICATE
+             MeshGrantData.Operation.FORWARD -> GrantRecord.Operation.FORWARD
+             MeshGrantData.Operation.GATEWAY -> GrantRecord.Operation.GATEWAY
+-        }, grant.encode(), grant.issuedAt, grant.expiry,
++        }
++
++    private fun record(grant: MeshGrantData) = GrantRecord(grant.id, grant.epoch, grant.issuerDevice,
++        grant.recipientDevice, grant.operation.recordOperation, grant.encode(), grant.issuedAt, grant.expiry,
+         grant.bytesTotal, grant.objectsTotal, grant.bytesPerSecond, grant.hopLimit)
+ 
+     private fun deviceRandom(): ByteArray {
+diff --git a/ghost/android/app/src/lab/kotlin/org/ghost/app/ui/MeshGatewayAdapter.kt b/ghost/android/app/src/lab/kotlin/org/ghost/app/ui/MeshGatewayAdapter.kt
+index ae7c371686aded46693c0dc6971be529dd5289c4..c0e54dfe5e8bb8a3e7d3887a5c88794193c640b7 100644
+--- a/ghost/android/app/src/lab/kotlin/org/ghost/app/ui/MeshGatewayAdapter.kt
++++ b/ghost/android/app/src/lab/kotlin/org/ghost/app/ui/MeshGatewayAdapter.kt
+@@ -95,16 +95,8 @@ internal class MeshGatewayAdapter(
+         runCatching {
+             val pairing = MeshPairing.parse(payload)
+             val id = unhex(contactId)
+-            val sql = app.openDatabaseDirectly() ?: return@runCatching null
+-            // Resolve DM scopes before taking the SQL lock: the messaging actor uses its own transaction.
+-            val ownScopes = app.messagingWiring.ownLocalScopes()
+-            sql.transaction {
+-                app.meshDevices.registerPeer(id, pairing.device)
+-                val grant = pairing.grant
+-                check(grant == null ||
+-                    app.meshDevices.acceptGrant(id, grant, System.currentTimeMillis() / 1_000L, ownScopes)) {
+-                    "pairing grant was refused"
+-                }
++            if (!app.meshDevices.acceptPairing(id, pairing.device, pairing.grant, System.currentTimeMillis() / 1_000L)) {
++                return@runCatching null
+             }
+             encode(pairing.rendezvousId)
+         }.getOrNull()
+diff --git a/ghost/android/app/src/main/kotlin/org/ghost/app/AppDatabase.kt b/ghost/android/app/src/main/kotlin/org/ghost/app/AppDatabase.kt
+index 8d185fc97d27cfc5fac03b6fb3c324c09b5f33f1..d296e92f10f8c56c66aad32e41c7989df8528066 100644
+--- a/ghost/android/app/src/main/kotlin/org/ghost/app/AppDatabase.kt
++++ b/ghost/android/app/src/main/kotlin/org/ghost/app/AppDatabase.kt
+@@ -6,6 +6,7 @@ import java.security.GeneralSecurityException
+ import java.util.concurrent.CopyOnWriteArrayList
+ import org.ghost.identity.ProtectionPolicyStore
+ import org.ghost.identity.contentAuthBoundOrNull
++import org.ghost.storage.RekeyDatabaseKeySelector
+ import org.ghost.storage.DatabaseKeyProvider
+ import org.ghost.storage.GhostDatabase
+ import org.ghost.storage.SqlExecutor
+@@ -48,8 +49,9 @@ internal object DatabaseAccess {
+  */
+ internal class AppDatabase(
+     private val context: Context,
+-    private val keys: DatabaseKeyProvider,
+-    private val legacyKeys: DatabaseKeyProvider,
++    private val currentKeys: () -> DatabaseKeyProvider,
++    private val envelopeExists: () -> Boolean,
++    private val legacyKeys: () -> DatabaseKeyProvider,
+     private val policy: () -> ProtectionPolicyStore.ReadResult,
+     private val rekeyPending: () -> Boolean,
+     private val contentBlocked: () -> Boolean = rekeyPending,
+@@ -58,7 +60,7 @@ internal class AppDatabase(
+     @Volatile
+     private var database: GhostDatabase? = null
+ 
+-    override fun keyExists(): Boolean = keys.exists()
++    override fun keyExists(): Boolean = envelopeExists()
+ 
+     // Synchronized: the check-then-open is otherwise racy between threads (the sync runtime's
+     // thread and a facade caller observed racing the first open on the emulator drill — two
+@@ -67,7 +69,7 @@ internal class AppDatabase(
+     @Synchronized
+     override fun open(purpose: DatabaseOpener.Purpose): SqlExecutor? {
+         val authBound = DatabaseAccess.contentAuthBound(policy(), contentBlocked()) ?: return null
+-        return openWith(purpose, keys, authBound)
++        return openWith(purpose, currentKeys(), authBound)
+     }
+ 
+     /** The LockStore-only path for an existing pre-policy install; it is not a content permission. */
+@@ -77,7 +79,7 @@ internal class AppDatabase(
+         return when (DatabaseAccess.unlockAccess(currentPolicy, contentBlocked())) {
+             DatabaseAccess.UnlockAccess.REFUSE -> null
+             DatabaseAccess.UnlockAccess.LEGACY_STANDARD ->
+-                openWith(DatabaseOpener.Purpose.FOREGROUND, legacyKeys, authBound = false)
++                openWith(DatabaseOpener.Purpose.FOREGROUND, legacyKeys(), authBound = false)
+             DatabaseAccess.UnlockAccess.REKEY_EXISTING_ONLY -> {
+                 val providers = try {
+                     rekeyKeys()
+@@ -107,7 +109,7 @@ internal class AppDatabase(
+             }
+             DatabaseAccess.UnlockAccess.CURRENT_POLICY -> {
+                 val authBound = currentPolicy.contentAuthBoundOrNull() ?: return null
+-                openWith(DatabaseOpener.Purpose.FOREGROUND, keys, authBound)
++                openWith(DatabaseOpener.Purpose.FOREGROUND, currentKeys(), authBound)
+             }
+         }
+     }
+diff --git a/ghost/android/app/src/main/kotlin/org/ghost/app/GhostApp.kt b/ghost/android/app/src/main/kotlin/org/ghost/app/GhostApp.kt
+index db096e65f88480bc2e945cb9b79d99451a2cf091..69c0ae660b4f0819dfe0a4a9c5fbdce7a111200c 100644
+--- a/ghost/android/app/src/main/kotlin/org/ghost/app/GhostApp.kt
++++ b/ghost/android/app/src/main/kotlin/org/ghost/app/GhostApp.kt
+@@ -64,8 +64,9 @@ class GhostApp : Application(), SyncHost {
+     private val database: AppDatabase by lazy {
+         AppDatabase(
+             context = this,
+-            keys = keys,
+-            legacyKeys = legacyKeys,
++            currentKeys = { keys },
++            envelopeExists = ::hasDatabaseKey,
++            legacyKeys = { legacyKeys },
+             policy = { protectionPolicy.read() },
+             rekeyPending = { rekeyPresence.blocksContent() },
+             contentBlocked = { rekeyPreparation.started || rekeyPresence.blocksContent() },
+@@ -141,7 +142,7 @@ class GhostApp : Application(), SyncHost {
+     internal fun hasIdentity(): Boolean = contentStore.read(IdentityManager.ENVELOPE_NAME) != null
+ 
+     /** Recovery calls this only unlocked/nonlocked; cold High-Risk never initializes the key wrapper. */
+-    internal fun hasDatabaseKey(): Boolean = keys.exists()
++    internal fun hasDatabaseKey(): Boolean = contentStore.read(DatabaseKeyProvider.ENVELOPE_NAME) != null
+ 
+     @Volatile
+     private var runtimeStarted = false
+@@ -494,11 +495,17 @@ class GhostApp : Application(), SyncHost {
+      * nothing syncs while only the lock screen shows. A link-opened app waits a further U[0, 2 min]
+      * at the first session (the LinkIntake half, S2's wiring).
+      */
++    private var observingRuntime = false // Main thread only.
++
+     val presence: AppPresence by lazy {
+         AppPresence(object : AppPresence.Listener {
+-            override fun onInteractive() = wiring.onInteractive()
++            override fun onInteractive() {
++                if (observingRuntime && runtimeStarted) wiring.onInteractive()
++            }
+ 
+-            override fun onNotInteractive() = wiring.onHidden()
++            override fun onNotInteractive() {
++                if (observingRuntime && runtimeStarted) wiring.onHidden()
++            }
+         })
+     }
+ 
+@@ -569,14 +576,22 @@ class GhostApp : Application(), SyncHost {
+         )
+         messagingWiring.setNotifier(notifier)
+         this.notifier = notifier
+-        ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
+-            override fun onStart(owner: LifecycleOwner) = wiring.onWindowVisible()
++        // Onboarding creates the key on the UI IO executor. Lifecycle registration runs on main.
++        mainExecutor.execute {
++            if (!runtimeStarted || observingRuntime) return@execute
++            observingRuntime = true
++            ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
++                override fun onStart(owner: LifecycleOwner) {
++                    if (runtimeStarted) wiring.onWindowVisible()
++                }
+ 
+-            override fun onStop(owner: LifecycleOwner) {
+-                meshRuntime.stop()
+-                wiring.onHidden()
+-            }
+-        })
++                override fun onStop(owner: LifecycleOwner) {
++                    meshRuntime.stop()
++                    if (runtimeStarted) wiring.onHidden()
++                }
++            })
++            if (presence.presence == AppPresence.Presence.INTERACTIVE) wiring.onInteractive()
++        }
+     }
+ 
+     /**
+diff --git a/ghost/android/app/src/main/kotlin/org/ghost/app/MainActivity.kt b/ghost/android/app/src/main/kotlin/org/ghost/app/MainActivity.kt
+index 8e96ef3b027ae206d878fc452a833418f81754db..c24e197d9a3aac0423d3e65f94514efe38589f07 100644
+--- a/ghost/android/app/src/main/kotlin/org/ghost/app/MainActivity.kt
++++ b/ghost/android/app/src/main/kotlin/org/ghost/app/MainActivity.kt
+@@ -166,7 +166,7 @@ class MainActivity : SecureActivity() {
+         }
+         if (android.os.Build.VERSION.SDK_INT == 29) {
+             val intent = try {
+-                keyguard.confirmDeviceCredentialIntent(
++                keyguard.createConfirmDeviceCredentialIntent(
+                     getString(org.ghost.ui.R.string.onboarding_words_title),
+                     getString(org.ghost.ui.R.string.onboarding_words_body),
+                 )
+diff --git a/ghost/android/app/src/main/kotlin/org/ghost/app/ui/AppNav.kt b/ghost/android/app/src/main/kotlin/org/ghost/app/ui/AppNav.kt
+index 045625c85dfa5c06c062035b2a8312b157c7bb79..6a84c72962404e1bc97b2addc5ee887bdd911702 100644
+--- a/ghost/android/app/src/main/kotlin/org/ghost/app/ui/AppNav.kt
++++ b/ghost/android/app/src/main/kotlin/org/ghost/app/ui/AppNav.kt
+@@ -96,6 +96,7 @@ import org.ghost.ui.feature.update.UpdateScreen
+ import org.ghost.ui.gateway.ActivateResult
+ import org.ghost.ui.gateway.ConversationSummary
+ import org.ghost.ui.gateway.ConversationView
++import org.ghost.ui.gateway.InvitePreview
+ import org.ghost.ui.gateway.InviteView
+ import org.ghost.ui.gateway.PaymentView
+ import org.ghost.ui.gateway.PurchaseView
+@@ -480,6 +481,7 @@ private fun MeshAppRoute(app: GhostApp, dm: org.ghost.ui.gateway.DmGateway, back
+     val activity = androidx.compose.ui.platform.LocalContext.current as? org.ghost.app.MainActivity
+     val permissions = remember {
+         buildList {
++            if (android.os.Build.VERSION.SDK_INT >= 37) add("android.permission.ACCESS_LOCAL_NETWORK")
+             if (android.os.Build.VERSION.SDK_INT >= 33) add(android.Manifest.permission.NEARBY_WIFI_DEVICES)
+             add(android.Manifest.permission.ACCESS_FINE_LOCATION)
+         }.toTypedArray()
+@@ -3430,7 +3432,7 @@ internal fun UpdateRoute(
+         actionJob = scope.launch {
+             try {
+                 if (mine != generation) return@launch
+-                target.action()
++                action(target)
+                 // Engine work is never rolled back; only its stale UI reload is suppressed.
+                 if (mine == generation && reloadAfter) {
+                     contentAvailable = false
+diff --git a/ghost/android/app/src/main/kotlin/org/ghost/app/ui/LockKeystore.kt b/ghost/android/app/src/main/kotlin/org/ghost/app/ui/LockKeystore.kt
+index e94b7d1042735799c4d6827698ca1014ae9a347b..d97fdb54ec447f85004b4c4e580018e8ae50f592 100644
+--- a/ghost/android/app/src/main/kotlin/org/ghost/app/ui/LockKeystore.kt
++++ b/ghost/android/app/src/main/kotlin/org/ghost/app/ui/LockKeystore.kt
+@@ -19,9 +19,7 @@ import javax.crypto.SecretKey
+  * it — declared, L11-U8).
+  */
+ class KeystorePinMac(private val strongBox: Boolean) : LockController.Mac {
+-    private val mac: Mac = Mac.getInstance("HmacSHA256").apply {
+-        init(pinKey())
+-    }
++    private val key: SecretKey by lazy { pinKey() }
+ 
+     override fun tag(salt: ByteArray, digits: CharArray): ByteArray {
+         val label = LABEL
+@@ -31,6 +29,9 @@ class KeystorePinMac(private val strongBox: Boolean) : LockController.Mac {
+             input[label.size] = 0
+             System.arraycopy(salt, 0, input, label.size + 1, salt.size)
+             for (i in digits.indices) input[label.size + 1 + salt.size + i] = digits[i].code.toByte()
++            // Android may reclaim an idle Keystore operation while the user is entering the PIN.
++            val mac = Mac.getInstance("HmacSHA256")
++            mac.init(key)
+             return mac.doFinal(input)
+         } finally {
+             input.fill(0)
+diff --git a/ghost/android/app/src/main/kotlin/org/ghost/app/ui/StrictLockGate.kt b/ghost/android/app/src/main/kotlin/org/ghost/app/ui/StrictLockGate.kt
+index 2426b0c0043095e0586ff0654e7db981922f0018..36229fb03648ea9f4c02bb77ee383fe77e90d296 100644
+--- a/ghost/android/app/src/main/kotlin/org/ghost/app/ui/StrictLockGate.kt
++++ b/ghost/android/app/src/main/kotlin/org/ghost/app/ui/StrictLockGate.kt
+@@ -50,7 +50,7 @@ internal fun shouldEnterSessionLock(
+  * recreate an identity. A genuinely fresh Missing policy stays on Welcome; an existing identity
+  * with missing/unreadable policy never inherits an unlocked Standard session.
+  */
+-internal fun initialSessionLocked(
++internal inline fun initialSessionLocked(
+     hasIdentity: Boolean,
+     policy: ProtectionPolicyStore.ReadResult,
+     pinConfigured: () -> Boolean,
+diff --git a/ghost/android/app/src/main/kotlin/org/ghost/app/ui/WipeController.kt b/ghost/android/app/src/main/kotlin/org/ghost/app/ui/WipeController.kt
+index aa35c2f245efcaff4324b677506ca2298af3bddf..6f23083ca1fe706f2734cbcb5feacb247eec3c74 100644
+--- a/ghost/android/app/src/main/kotlin/org/ghost/app/ui/WipeController.kt
++++ b/ghost/android/app/src/main/kotlin/org/ghost/app/ui/WipeController.kt
+@@ -27,7 +27,7 @@ import java.io.File
+  * W4–W6 run silently first. A crash before W3 leaves an intact app; any crash after W3 is
+  * completed at the next start. [residue] returns exactly that predicate's evidence.
+  */
+-class WipeController(
++class WipeController internal constructor(
+     private val files: Filesystem,
+     private val stopStacks: () -> Unit,
+     private val deleteEnvelopes: () -> Unit,
+diff --git a/ghost/android/app/src/test/kotlin/org/ghost/app/AppDatabaseAdmissionTest.kt b/ghost/android/app/src/test/kotlin/org/ghost/app/AppDatabaseAdmissionTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..f9a444bf99075e8242ca8b3bf163fef23e3b93aa
+--- /dev/null
++++ b/ghost/android/app/src/test/kotlin/org/ghost/app/AppDatabaseAdmissionTest.kt
+@@ -0,0 +1,41 @@
++package org.ghost.app
++
++import androidx.test.core.app.ApplicationProvider
++import android.app.Application
++import org.ghost.identity.ProtectionPolicyStore
++import org.ghost.sync.android.DatabaseOpener
++import org.junit.Assert.assertArrayEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.annotation.Config
++
++@RunWith(RobolectricTestRunner::class)
++@Config(sdk = [35], application = Application::class)
++class AppDatabaseAdmissionTest {
++    @Test
++    fun unavailablePolicyOrPendingRekeyNeverSelectsAKeyForContent() {
++        val context = ApplicationProvider.getApplicationContext<Application>()
++        val originalDatabases = context.databaseList().sorted().toTypedArray()
++        val cases = listOf(
++            ProtectionPolicyStore.ReadResult.Missing to false,
++            ProtectionPolicyStore.ReadResult.Unavailable to false,
++            ProtectionPolicyStore.ReadResult.Present(ProtectionPolicyStore.Mode.STANDARD) to true,
++        )
++        for ((policy, blocked) in cases) {
++            val database = AppDatabase(
++                context = context,
++                currentKeys = { error("selected current key before admission") },
++                legacyKeys = { error("selected legacy key for content") },
++                envelopeExists = { false },
++                policy = { policy },
++                rekeyPending = { blocked },
++            )
++            assertFalse(database.keyExists())
++            for (purpose in DatabaseOpener.Purpose.entries) assertNull(database.open(purpose))
++        }
++        assertArrayEquals(originalDatabases, context.databaseList().sorted().toTypedArray())
++    }
++}
+diff --git a/ghost/android/identity/src/main/kotlin/org/ghost/identity/AndroidKeystoreWrapper.kt b/ghost/android/identity/src/main/kotlin/org/ghost/identity/AndroidKeystoreWrapper.kt
+index 77030a2bf3c6fee8362c80b52c4b4411f1252a0c..0751b105b121285cc53b136755eb310abee93353 100644
+--- a/ghost/android/identity/src/main/kotlin/org/ghost/identity/AndroidKeystoreWrapper.kt
++++ b/ghost/android/identity/src/main/kotlin/org/ghost/identity/AndroidKeystoreWrapper.kt
+@@ -94,13 +94,13 @@ class AndroidKeystoreWrapper(
+         return generator.generateKey()
+     }
+ 
++    enum class Domain { DATABASE, ROOT_IDENTITY }
++
+     companion object {
+         const val DEFAULT_ALIAS = "ghost.v1.secret-wrap"
+         const val DATABASE_AUTH_BOUND_ALIAS = "ghost.v1.high-risk.database-key"
+         const val ROOT_AUTH_BOUND_ALIAS = "ghost.v1.high-risk.root-entropy"
+ 
+-        enum class Domain { DATABASE, ROOT_IDENTITY }
+-
+         /** Standard remains byte-compatible; each High-Risk domain gets a newly generated key. */
+         fun forPolicy(authBound: Boolean, domain: Domain): AndroidKeystoreWrapper = AndroidKeystoreWrapper(
+             alias = if (!authBound) {
+diff --git a/ghost/android/identity/src/main/kotlin/org/ghost/identity/DurableNoBackupSecretStore.kt b/ghost/android/identity/src/main/kotlin/org/ghost/identity/DurableNoBackupSecretStore.kt
+index ec0d88d6a6b87cc45d1dac1f5d84ccd139097059..8c1106558e77793a0c8668f386622b35daf9a2e8 100644
+--- a/ghost/android/identity/src/main/kotlin/org/ghost/identity/DurableNoBackupSecretStore.kt
++++ b/ghost/android/identity/src/main/kotlin/org/ghost/identity/DurableNoBackupSecretStore.kt
+@@ -3,7 +3,10 @@ package org.ghost.identity
+ import android.content.Context
+ import java.io.File
+ import java.io.FileOutputStream
+-import java.io.RandomAccessFile
++import android.system.ErrnoException
++import android.system.Os
++import android.system.OsConstants
++import java.io.IOException
+ import java.nio.file.Files
+ import java.nio.file.Path
+ import java.nio.file.StandardCopyOption
+@@ -64,7 +67,17 @@ class DurableNoBackupSecretStore internal constructor(
+ 
+     private companion object {
+         fun syncDirectory(directory: File) {
+-            RandomAccessFile(directory, "r").use { it.fd.sync() }
++            try {
++                val fd = Os.open(directory.path, OsConstants.O_RDONLY or OsConstants.O_CLOEXEC, 0)
++                try {
++                    if (!OsConstants.S_ISDIR(Os.fstat(fd).st_mode)) throw IOException("expected a directory")
++                    Os.fsync(fd)
++                } finally {
++                    Os.close(fd)
++                }
++            } catch (e: ErrnoException) {
++                throw IOException("could not sync the secret store directory", e)
++            }
+         }
+     }
+ }
+diff --git a/ghost/android/identity/src/main/kotlin/org/ghost/identity/RekeyCoordinator.kt b/ghost/android/identity/src/main/kotlin/org/ghost/identity/RekeyCoordinator.kt
+index d9e5e485cbcf3887548661eb9f8dc8e534605280..511195f59c6734ed8ab6be0f3c79e04c6c5c0db0 100644
+--- a/ghost/android/identity/src/main/kotlin/org/ghost/identity/RekeyCoordinator.kt
++++ b/ghost/android/identity/src/main/kotlin/org/ghost/identity/RekeyCoordinator.kt
+@@ -71,8 +71,9 @@ class RekeyCoordinator(
+             throw IOException("policy read-back failed")
+         }
+         for (record in records) {
+-            store.deleteDurably(oldName(record.name))
++            // Recovery authenticates a surviving candidate against its backup.
+             store.deleteDurably(newName(record.name))
++            store.deleteDurably(oldName(record.name))
+         }
+         journal.clear()
+     }
+@@ -125,7 +126,7 @@ class RekeyCoordinator(
+         if (opensWith(current, record.oldWrapper)) return false
+ 
+         val backup = store.read(oldName(record.name))
+-        if (opensWith(backup, record.oldWrapper)) {
++        if (backup != null && opensWith(backup, record.oldWrapper)) {
+             store.writeDurably(record.name, backup)
+             if (!samePlaintext(backup, record.oldWrapper, store.read(record.name), record.oldWrapper)) {
+                 throw IOException("backup restore read-back failed")
+diff --git a/ghost/android/identity/src/main/kotlin/org/ghost/identity/RekeyOperationRunner.kt b/ghost/android/identity/src/main/kotlin/org/ghost/identity/RekeyOperationRunner.kt
+index 4def18f841163a2cacef15231b051a0372d2a3b2..603d5348d98128c2c6689492802173769eed6f0a 100644
+--- a/ghost/android/identity/src/main/kotlin/org/ghost/identity/RekeyOperationRunner.kt
++++ b/ghost/android/identity/src/main/kotlin/org/ghost/identity/RekeyOperationRunner.kt
+@@ -43,7 +43,7 @@ class RekeyOperationRunner(
+ 
+     private fun runLocked(target: ProtectionMode): Boolean {
+         if (!authorized()) return false
+-        return try {
++        try {
+             val current = journal.read()
+             if (current is RekeyJournal.ReadResult.Unavailable) return false
+             // SQL recovery selects/opens the current DB key only after the OS lock and auth.
+@@ -68,17 +68,17 @@ class RekeyOperationRunner(
+                 }
+             }
+         } catch (_: IOException) {
+-            false
++            return false
+         } catch (_: GeneralSecurityException) {
+-            false
++            return false
+         } catch (_: ProviderException) {
+-            false
++            return false
+         } catch (_: SecurityException) {
+-            false
++            return false
+         } catch (_: IllegalStateException) {
+-            false
++            return false
+         } catch (_: IllegalArgumentException) {
+-            false
++            return false
+         }
+     }
+ }
+diff --git a/ghost/android/identity/src/test/kotlin/org/ghost/identity/RekeyCoordinatorTest.kt b/ghost/android/identity/src/test/kotlin/org/ghost/identity/RekeyCoordinatorTest.kt
+index 8abf82e430aa4224db760f7572aa285cd158c236..2c5c45240eb8c8ec330b6f87cad4dce6f56fdd8d 100644
+--- a/ghost/android/identity/src/test/kotlin/org/ghost/identity/RekeyCoordinatorTest.kt
++++ b/ghost/android/identity/src/test/kotlin/org/ghost/identity/RekeyCoordinatorTest.kt
+@@ -7,6 +7,8 @@ import javax.crypto.Mac
+ import javax.crypto.spec.SecretKeySpec
+ import org.junit.Assert.assertArrayEquals
+ import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNotNull
+ import org.junit.Assert.assertNull
+ import org.junit.Assert.assertThrows
+ import org.junit.Assert.assertTrue
+@@ -252,7 +254,7 @@ class RekeyCoordinatorTest {
+         val directory = Files.createTempDirectory("ghost-rekey-runner").toFile()
+         try {
+             val lock = RekeyOperationLock(directory.resolve("rekey.lock"))
+-            val runner = RekeyOperationRunner(lock, world.journal, world.coordinator) { true }
++            val runner = RekeyOperationRunner(lock, world.journal, world.coordinator, authorized = { true })
+             assertTrue(runner.run(ProtectionPolicyStore.Mode.HIGH_RISK))
+             world.assertComplete()
+             val again = lock.acquire()
+@@ -322,7 +324,7 @@ class RekeyCoordinatorTest {
+         try {
+             val lock = RekeyOperationLock(directory.resolve("rekey.lock"))
+             var authorized = true
+-            val runner = RekeyOperationRunner(lock, world.journal, world.coordinator) { authorized }
++            val runner = RekeyOperationRunner(lock, world.journal, world.coordinator, authorized = { authorized })
+             val held = lock.acquire()!!
+             assertEquals(false, runner.run(ProtectionPolicyStore.Mode.HIGH_RISK))
+             held.close()
+@@ -344,7 +346,7 @@ class RekeyCoordinatorTest {
+         val directory = Files.createTempDirectory("ghost-rekey-runner-resume").toFile()
+         try {
+             val lock = RekeyOperationLock(directory.resolve("rekey.lock"))
+-            val runner = RekeyOperationRunner(lock, world.journal, world.coordinator) { true }
++            val runner = RekeyOperationRunner(lock, world.journal, world.coordinator, authorized = { true })
+             assertEquals(false, runner.run(ProtectionPolicyStore.Mode.HIGH_RISK))
+             world.failures.at = 0
+             assertTrue(runner.run(ProtectionPolicyStore.Mode.HIGH_RISK))
+diff --git a/ghost/android/identity/src/test/kotlin/org/ghost/identity/RekeyJournalTest.kt b/ghost/android/identity/src/test/kotlin/org/ghost/identity/RekeyJournalTest.kt
+index 54caee4121743c339a28c9682cd76b6b962eaa68..d728d2dd9a2f939e3b676dcc5c3d42a423f1b418 100644
+--- a/ghost/android/identity/src/test/kotlin/org/ghost/identity/RekeyJournalTest.kt
++++ b/ghost/android/identity/src/test/kotlin/org/ghost/identity/RekeyJournalTest.kt
+@@ -80,7 +80,7 @@ class RekeyJournalTest {
+         val f = Fixture()
+         val operation = f.journal.begin(ProtectionPolicyStore.Mode.HIGH_RISK)!!
+         val read = f.journal.read()
+-        assertTrue(read is RekeyJournal.ReadResult.Present)
++        check(read is RekeyJournal.ReadResult.Present)
+         assertEquals(ProtectionPolicyStore.Mode.HIGH_RISK, read.operation.target)
+         assertArrayEquals(operation.operationId, read.operation.operationId)
+         assertEquals(16, operation.operationId.size)
+diff --git a/ghost/android/mesh-store/src/main/kotlin/org/ghost/mesh/store/MeshStore.kt b/ghost/android/mesh-store/src/main/kotlin/org/ghost/mesh/store/MeshStore.kt
+index 76a1ce2fe7eda5b4a48a2715044a2a8b5fd61209..a498fc99f17d7c727b1a354d832f7ef0fb1d12be 100644
+--- a/ghost/android/mesh-store/src/main/kotlin/org/ghost/mesh/store/MeshStore.kt
++++ b/ghost/android/mesh-store/src/main/kotlin/org/ghost/mesh/store/MeshStore.kt
+@@ -104,17 +104,17 @@ class MeshStore {
+     /** Installed by the one production service; mutation invalidates before waiting for the write lease. */
+     @Volatile var invalidateAcks: () -> Unit = {}
+ 
+-    fun <T> withAckLease(block: () -> T): T = ackGate.readLock.withLock(block)
++    fun <T> withAckLease(block: () -> T): T = ackGate.readLock().withLock(block)
+ 
+     /** After invalidation/abort, no deposit/admission or native emit remains in flight when this returns. */
+-    fun awaitAckQuiescence() = ackGate.writeLock.withLock { Unit }
++    fun awaitAckQuiescence() = ackGate.writeLock().withLock { Unit }
+ 
+     private fun <T> invalidatingWrite(block: () -> T): T {
+         invalidateAcks()
+-        return ackGate.writeLock.withLock(block)
++        return ackGate.writeLock().withLock(block)
+     }
+ 
+-    private fun <T> grantStateWrite(block: () -> T): T = ackGate.writeLock.withLock(block)
++    private fun <T> grantStateWrite(block: () -> T): T = ackGate.writeLock().withLock(block)
+ 
+     fun policy(sql: SqlExecutor): MeshPolicy {
+         var result: MeshPolicy? = null
+@@ -178,8 +178,8 @@ class MeshStore {
+         sql.query("SELECT g.encoded FROM mesh_grant g " +
+             "JOIN verified_device issuer ON issuer.device_id = g.issuer_device " +
+             "JOIN verified_device recipient ON recipient.device_id = g.recipient_device " +
+-            "JOIN mesh_grant_epoch h ON h.issuer_role = issuer.role_public " +
+-            "AND h.recipient_role = recipient.role_public AND h.last_epoch = g.epoch " +
++            "JOIN mesh_grant_operation_epoch h ON h.issuer_role = issuer.role_public " +
++            "AND h.recipient_role = recipient.role_public AND h.operation = g.operation AND h.last_epoch = g.epoch " +
+             "WHERE g.issuer_device = ?1 AND g.recipient_device = ?2 " +
+             "AND g.operation = 'communicate' AND g.revoked = 0 AND g.issued_at_seconds <= ?3 AND g.expiry_seconds >= ?3 " +
+             "LIMIT 2", listOf(issuer, recipient, now)) { matches += it.blob(0) }
+@@ -230,6 +230,21 @@ class MeshStore {
+         }
+     }
+ 
++    private fun writeGrantOperationEpoch(sql: SqlExecutor, issuerRole: ByteArray, recipientRole: ByteArray,
++        operation: GrantRecord.Operation, next: Long) {
++        val keys = listOf(issuerRole, recipientRole, operation.wire)
++        val previous = sql.queryLong("SELECT last_epoch FROM mesh_grant_operation_epoch WHERE issuer_role = ?1 " +
++            "AND recipient_role = ?2 AND operation = ?3", keys)
++        if (previous == null) {
++            check(sql.execUpdate("INSERT INTO mesh_grant_operation_epoch(issuer_role, recipient_role, operation, last_epoch) " +
++                "VALUES (?1, ?2, ?3, ?4)", keys + next) == 1)
++        } else {
++            check(next > previous)
++            check(sql.execUpdate("UPDATE mesh_grant_operation_epoch SET last_epoch = ?4 WHERE issuer_role = ?1 " +
++                "AND recipient_role = ?2 AND operation = ?3 AND last_epoch = ?5", keys + listOf(next, previous)) == 1)
++        }
++    }
++
+     private fun advanceMaxTime(sql: SqlExecutor, now: Long): Boolean {
+         require(now >= 0)
+         val current = sql.queryLong("SELECT max_time_seen FROM mesh_policy WHERE singleton = 1")
+@@ -240,14 +255,16 @@ class MeshStore {
+         return true
+     }
+ 
+-    /** Allocates a directional epoch without rotating the device role key; gaps after failure are safe. */
+-    fun nextGrantEpoch(sql: SqlExecutor, issuerRole: ByteArray, recipientRole: ByteArray, now: Long): Long? = grantStateWrite {
++    /** A failed reservation leaves that operation closed without replacing a different operation. */
++    fun nextGrantEpoch(sql: SqlExecutor, issuerRole: ByteArray, recipientRole: ByteArray,
++        operation: GrantRecord.Operation, now: Long): Long? = grantStateWrite {
+         require(issuerRole.size == 32 && recipientRole.size == 32 && now >= 0)
+         sql.transaction {
+             val previous = grantEpoch(sql, issuerRole, recipientRole)
+             if (previous == Long.MAX_VALUE || !advanceMaxTime(sql, now)) return@transaction null
+             val next = previous + 1
+             writeGrantEpoch(sql, issuerRole, recipientRole, previous, next)
++            writeGrantOperationEpoch(sql, issuerRole, recipientRole, operation, next)
+             next
+         }
+     }
+@@ -257,15 +274,48 @@ class MeshStore {
+         now: Long): Boolean = grantStateWrite {
+         require(now >= 0 && issuerRole.size == 32 && recipientRole.size == 32)
+         sql.transaction {
+-            val previous = grantEpoch(sql, issuerRole, recipientRole)
+             if (!advanceMaxTime(sql, now)) return@transaction false
+-            if (grant.epoch <= previous || grant.issuedAt > now || grant.expiry < now) return@transaction false
+-            putGrant(sql, grant)
+-            writeGrantEpoch(sql, issuerRole, recipientRole, previous, grant.epoch)
+-            true
++            acceptGrantWrite(sql, grant, issuerRole, recipientRole, now) {}
+         }
+     }
+ 
++    /** Publishes the verified peer and its authenticated grant in one transaction. */
++    fun acceptPairing(sql: SqlExecutor, peer: VerifiedDevice, own: VerifiedDevice, grant: GrantRecord?,
++        now: Long): Boolean = invalidatingWrite {
++        require(peer.contactId.contentEquals(own.contactId))
++        sql.transaction {
++            if (grant == null) {
++                verifyDeviceWrite(sql, peer, own.deviceId)
++                return@transaction true
++            }
++            require(grant.issuerDevice.contentEquals(peer.deviceId) &&
++                grant.recipientDevice.contentEquals(own.deviceId))
++            val current = policy(sql)
++            val allowed = when (grant.operation) {
++                GrantRecord.Operation.COMMUNICATE -> true
++                GrantRecord.Operation.FORWARD -> current.mode != MeshPolicy.Mode.OFF && current.forwarding &&
++                    current.clockTrusted
++                GrantRecord.Operation.GATEWAY -> current.mode == MeshPolicy.Mode.HYBRID && current.gateway &&
++                    current.clockTrusted
++            }
++            if (!allowed || !advanceMaxTime(sql, now)) return@transaction false
++            acceptGrantWrite(sql, grant, peer.rolePublic, own.rolePublic, now) {
++                verifyDeviceWrite(sql, peer, own.deviceId)
++            }
++        }
++    }
++
++    private fun acceptGrantWrite(sql: SqlExecutor, grant: GrantRecord, issuerRole: ByteArray,
++        recipientRole: ByteArray, now: Long, verifyPeer: () -> Unit): Boolean {
++        val previous = grantEpoch(sql, issuerRole, recipientRole)
++        if (grant.epoch <= previous || grant.issuedAt > now || grant.expiry < now) return false
++        verifyPeer()
++        putGrant(sql, grant)
++        writeGrantEpoch(sql, issuerRole, recipientRole, previous, grant.epoch)
++        writeGrantOperationEpoch(sql, issuerRole, recipientRole, grant.operation, grant.epoch)
++        return true
++    }
++
+     /** Advances only the local clock high-water mark, without a write-lock upgrade inside an ACK lease. */
+     fun noteGrantUse(sql: SqlExecutor, now: Long): Boolean = sql.transaction { advanceMaxTime(sql, now) }
+ 
+@@ -276,8 +326,8 @@ class MeshStore {
+         sql.query("SELECT g.encoded FROM mesh_grant g " +
+             "JOIN verified_device issuer ON issuer.device_id = g.issuer_device " +
+             "JOIN verified_device recipient ON recipient.device_id = g.recipient_device " +
+-            "JOIN mesh_grant_epoch h ON h.issuer_role = issuer.role_public " +
+-            "AND h.recipient_role = recipient.role_public AND h.last_epoch = g.epoch " +
++            "JOIN mesh_grant_operation_epoch h ON h.issuer_role = issuer.role_public " +
++            "AND h.recipient_role = recipient.role_public AND h.operation = g.operation AND h.last_epoch = g.epoch " +
+             "WHERE g.issuer_device = ?1 AND g.recipient_device = ?2 " +
+             "AND g.operation = 'forward' AND g.revoked = 0 AND g.issued_at_seconds <= ?3 AND g.expiry_seconds >= ?3 " +
+             "LIMIT 2", listOf(issuer, recipient, now)) { out += it.blob(0) }
+@@ -286,7 +336,7 @@ class MeshStore {
+ 
+     /** QR/fingerprint verification is required both in the contact engine and in the device proof. */
+     fun verifyDevice(sql: SqlExecutor, device: VerifiedDevice, ownDeviceId: ByteArray? = null) = invalidatingWrite {
+-        verifyDeviceWrite(sql, device, ownDeviceId)
++        sql.transaction { verifyDeviceWrite(sql, device, ownDeviceId) }
+     }
+ 
+     private fun verifyDeviceWrite(sql: SqlExecutor, device: VerifiedDevice, ownDeviceId: ByteArray?) {
+@@ -303,7 +353,7 @@ class MeshStore {
+             listOf(device.contactId, device.deviceId, device.identityPublic, ownDeviceId)) {
+             previous += it.blob(0) to it.long(1)
+         }
+-        previous.forEach { (id, epoch) -> revokeDevice(sql, id, epoch) }
++        previous.forEach { (id, epoch) -> revokeDeviceWrite(sql, id, epoch) }
+         writeDevice(sql, device)
+     }
+ 
+@@ -337,12 +387,14 @@ class MeshStore {
+ 
+     fun revokeDevice(sql: SqlExecutor, deviceId: ByteArray, epoch: Long) = invalidatingWrite {
+         require(deviceId.size == 32 && epoch >= 0)
+-        sql.transaction {
+-            sql.execUpdate("UPDATE verified_device SET state = 'revoked', device_epoch = ?2 WHERE device_id = ?1 AND device_epoch <= ?2",
+-                listOf(deviceId, epoch))
+-            sql.execUpdate("UPDATE mesh_grant SET revoked = 1 WHERE issuer_device = ?1 OR recipient_device = ?1", listOf(deviceId))
+-            removeRevokedOrExpired(sql, Long.MAX_VALUE)
+-        }
++        sql.transaction { revokeDeviceWrite(sql, deviceId, epoch) }
++    }
++
++    private fun revokeDeviceWrite(sql: SqlExecutor, deviceId: ByteArray, epoch: Long) {
++        sql.execUpdate("UPDATE verified_device SET state = 'revoked', device_epoch = ?2 WHERE device_id = ?1 AND device_epoch <= ?2",
++            listOf(deviceId, epoch))
++        sql.execUpdate("UPDATE mesh_grant SET revoked = 1 WHERE issuer_device = ?1 OR recipient_device = ?1", listOf(deviceId))
++        removeRevokedOrExpired(sql, Long.MAX_VALUE)
+     }
+ 
+     /** Native grant signature/shape/epoch verification happens before this persistence call. */
+@@ -368,7 +420,7 @@ class MeshStore {
+     fun revocationCertificate(sql: SqlExecutor, grantId: ByteArray): ByteArray? =
+         sql.queryBlob("SELECT encoded FROM mesh_grant_revocation WHERE grant_id = ?", listOf(grantId))
+ 
+-    /** Remote rule: only the grant at the receiver's current high-water can be revoked. */
++    /** Remote rule: only the exact grant current for its operation can be revoked. */
+     fun applyGrantRevocation(sql: SqlExecutor, record: GrantRevocationRecord,
+         now: Long): GrantRevocationOutcome = applyGrantRevocationInternal(sql, record, now, true)
+ 
+@@ -397,8 +449,14 @@ class MeshStore {
+             if (grant.epoch != record.revokedEpoch || !MessageDigest.isEqual(grant.encoded, record.grantEncoded)) {
+                 return@transaction GrantRevocationOutcome.REFUSED
+             }
+-            if (requireCurrentHighWater &&
+-                grantEpoch(sql, record.issuerRole, record.recipientRole) != record.revokedEpoch
++            if (requireCurrentHighWater && sql.queryLong(
++                    "SELECT 1 FROM mesh_grant_operation_epoch h " +
++                        "JOIN verified_device issuer ON issuer.role_public = h.issuer_role AND issuer.device_id = ?1 " +
++                        "JOIN verified_device recipient ON recipient.role_public = h.recipient_role AND recipient.device_id = ?2 " +
++                        "WHERE h.issuer_role = ?3 AND h.recipient_role = ?4 AND h.operation = ?5 AND h.last_epoch = ?6",
++                    listOf(grant.issuerDevice, grant.recipientDevice, record.issuerRole, record.recipientRole,
++                        grant.operation.wire, record.revokedEpoch),
++                ) != 1L
+             ) return@transaction GrantRevocationOutcome.REFUSED
+             sql.execUpdate("UPDATE mesh_grant SET revoked = 1 WHERE grant_id = ?", listOf(record.grantId))
+             check(sql.queryLong("SELECT revoked FROM mesh_grant WHERE grant_id = ?", listOf(record.grantId)) == 1L)
+diff --git a/ghost/android/mesh-store/src/test/kotlin/org/ghost/mesh/store/MeshStoreTest.kt b/ghost/android/mesh-store/src/test/kotlin/org/ghost/mesh/store/MeshStoreTest.kt
+index 3535bf1c21dcdac50f4cc13eeff6da6475310938..36c32ff4cee52b1ceb2d0162bea2b2858f1ff021 100644
+--- a/ghost/android/mesh-store/src/test/kotlin/org/ghost/mesh/store/MeshStoreTest.kt
++++ b/ghost/android/mesh-store/src/test/kotlin/org/ghost/mesh/store/MeshStoreTest.kt
+@@ -2,6 +2,7 @@ package org.ghost.mesh.store
+ 
+ import org.ghost.storage.JdbcSqlExecutor
+ import org.ghost.storage.MigrationRunner
++import org.ghost.storage.Schema
+ import org.ghost.storage.queryBlob
+ import org.ghost.storage.queryLong
+ import org.ghost.storage.queryString
+@@ -18,18 +19,20 @@ class MeshStoreTest {
+     private val inner = ByteArray(16) { 5 }
+     private val outer = ByteArray(16) { 6 }
+ 
+-    private fun world(): JdbcSqlExecutor = JdbcSqlExecutor().also { db ->
+-        MigrationRunner(db).migrate()
++    private fun world(version: Int = Schema.CURRENT_VERSION): JdbcSqlExecutor = JdbcSqlExecutor().also { db ->
++        MigrationRunner(db, Schema.migrations.filter { it.version <= version }).migrate()
+         db.exec("INSERT INTO dm_contact(contact_id, identity_pk, card_env, card_index, pinned_identity, trust_state, source, establishment, verified_fp) " +
+             "VALUES (?1, ?2, ?3, 0, ?2, 'verified', 'qr_in_person', 'ready', ?2)",
+             listOf(contact, ByteArray(32) { 7 }, ByteArray(159) { 8 }))
+     }
+ 
+     private fun device(id: ByteArray, epoch: Long = 1) = VerifiedDevice(contact, id, ByteArray(32) { 7 },
+-        ByteArray(32) { 10 }, epoch, ByteArray(32) { 11 })
++        id.copyOf(), epoch, ByteArray(32) { 11 })
+ 
+-    private fun grant() = GrantRecord(grantId, 1, own, peer, GrantRecord.Operation.FORWARD,
+-        ByteArray(300) { 12 }, 100, 1_000, 1_000_000, 3, 70_000, 2)
++    private fun grant(id: ByteArray = grantId, epoch: Long = 1,
++        operation: GrantRecord.Operation = GrantRecord.Operation.FORWARD, expiry: Long = 1_000) =
++        GrantRecord(id, epoch, own, peer, operation, ByteArray(300) { 12 }, 100, expiry, 1_000_000, 3, 70_000,
++            if (operation == GrantRecord.Operation.FORWARD) 2 else 0)
+ 
+     private fun objectValue() = QueuedObject(inner, outer, grantId, ByteArray(32) { 20 },
+         ByteArray(65_536) { 13 }, 900, 1, ByteArray(64) { 14 }, ByteArray(64) { 15 })
+@@ -57,6 +60,35 @@ class MeshStoreTest {
+         }
+     }
+ 
++    @Test
++    fun pairingCommitsVerifiedPeerAndGrantTogether() {
++        world().use { db ->
++            val store = MeshStore()
++            val ownDevice = device(own)
++            val peerDevice = VerifiedDevice(contact, peer, ByteArray(32) { 7 },
++                ByteArray(32) { 13 }, 1, ByteArray(32) { 14 })
++            store.putOwnDevice(db, ownDevice)
++            val incoming = GrantRecord(grantId, 1, peer, own, GrantRecord.Operation.COMMUNICATE,
++                ByteArray(300) { 12 }, 100, 1_000, 1_000_000, 3, 70_000, 0)
++            assertFalse(store.acceptPairing(db, peerDevice, ownDevice, incoming, 99))
++            assertEquals(1L, db.queryLong("SELECT count(*) FROM verified_device"))
++
++            db.exec("CREATE TRIGGER pairing_fault BEFORE INSERT ON mesh_grant " +
++                "BEGIN SELECT RAISE(ABORT, 'fixture interruption'); END")
++            assertThrows { store.acceptPairing(db, peerDevice, ownDevice, incoming, 100) }
++            assertEquals(1L, db.queryLong("SELECT count(*) FROM verified_device"))
++            assertEquals(0L, db.queryLong("SELECT count(*) FROM mesh_grant"))
++            assertEquals(0L, store.grantEpoch(db, peerDevice.rolePublic, ownDevice.rolePublic))
++
++            db.exec("DROP TRIGGER pairing_fault")
++            assertTrue(store.acceptPairing(db, peerDevice, ownDevice, incoming, 100))
++            assertEquals(2L, db.queryLong("SELECT count(*) FROM verified_device"))
++            assertEquals(1L, db.queryLong("SELECT count(*) FROM mesh_grant"))
++            assertEquals(1L, store.grantEpoch(db, peerDevice.rolePublic, ownDevice.rolePublic))
++            assertFalse(store.acceptPairing(db, peerDevice, ownDevice, incoming, 101))
++        }
++    }
++
+     @Test
+     fun duplicateAdmissionIsIdempotentAndConflictIsRefused() {
+         world().use { db ->
+@@ -426,7 +458,7 @@ class MeshStoreTest {
+             val current = GrantRecord(grantId, 7, own, peer, GrantRecord.Operation.FORWARD,
+                 ByteArray(300) { 12 }, 100, 1_000, 1_000_000, 3, 70_000, 2)
+             assertTrue(store.acceptGrant(db, current, own, peer, 100))
+-            assertEquals(8L, store.nextGrantEpoch(db, own, peer, 101))
++            assertEquals(8L, store.nextGrantEpoch(db, own, peer, GrantRecord.Operation.FORWARD, 101))
+             val record = GrantRevocationRecord(grantId, own, peer, 7, ByteArray(32) { 16 },
+                 current.encoded, ByteArray(600) { 17 })
+             assertEquals(GrantRevocationOutcome.APPLIED, store.applyLocalGrantRevocation(db, record, 101))
+@@ -493,15 +525,16 @@ class MeshStoreTest {
+             assertTrue(store.acceptGrant(db, incoming(72, 2), own, peer, 100))
+             assertEquals(2L, store.grantEpoch(db, own, peer))
+             // Restart through a fresh store: the next epoch comes from durable state, not device epoch.
+-            assertEquals(3L, MeshStore().nextGrantEpoch(db, own, peer, 101))
+-            assertEquals(1L, store.nextGrantEpoch(db, peer, own, 101))
++            assertEquals(3L, MeshStore().nextGrantEpoch(db, own, peer, GrantRecord.Operation.FORWARD, 101))
++            assertEquals(1L, store.nextGrantEpoch(db, peer, own, GrantRecord.Operation.FORWARD, 101))
+             assertTrue(store.noteGrantUse(db, 101))
+             assertFalse(store.noteGrantUse(db, 100))
+             assertFalse(store.acceptGrant(db, incoming(73, 3), own, peer, 100))
+-            assertTrue(store.acceptGrant(db, incoming(73, 3), own, peer, 102))
+-            assertFalse(store.acceptGrant(db, incoming(74, 4), own, peer, 1_001))
+-            assertFalse(store.acceptGrant(db, incoming(74, 4), own, peer, 500))
+-            assertEquals(3L, db.queryLong("SELECT last_epoch FROM mesh_grant_epoch WHERE issuer_role = ? AND recipient_role = ?",
++            assertFalse(store.acceptGrant(db, incoming(73, 3), own, peer, 102))
++            assertTrue(store.acceptGrant(db, incoming(73, 4), own, peer, 102))
++            assertFalse(store.acceptGrant(db, incoming(74, 5), own, peer, 1_001))
++            assertFalse(store.acceptGrant(db, incoming(74, 5), own, peer, 500))
++            assertEquals(4L, db.queryLong("SELECT last_epoch FROM mesh_grant_epoch WHERE issuer_role = ? AND recipient_role = ?",
+                 listOf(own, peer)))
+         }
+     }
+@@ -547,7 +580,7 @@ class MeshStoreTest {
+             store.putGrant(db, incoming(96, 8, GrantRecord.Operation.FORWARD, 97))
+             assertTrue(store.forwardGrantsBetween(db, own, peer, 110).isEmpty())
+ 
+-            assertEquals(9L, store.nextGrantEpoch(db, own, peer, 120))
++            assertEquals(9L, store.nextGrantEpoch(db, own, peer, GrantRecord.Operation.COMMUNICATE, 120))
+             val ninth = incoming(98, 9, GrantRecord.Operation.COMMUNICATE, 99)
+             store.putGrant(db, ninth)
+             assertTrue(store.grantBetween(db, own, peer, 120)?.contentEquals(ninth.encoded) == true)
+@@ -555,6 +588,70 @@ class MeshStoreTest {
+         }
+     }
+ 
++    @Test
++    fun communicateAndForwardCoexistAndRevokeIndependently() {
++        world().use { db ->
++            val store = MeshStore()
++            store.verifyDevice(db, device(own))
++            store.verifyDevice(db, device(peer), own)
++            val communicate = grant(id = ByteArray(16) { 61 }, operation = GrantRecord.Operation.COMMUNICATE)
++            val forward = grant(epoch = 2)
++            assertTrue(store.acceptGrant(db, communicate, own, peer, 100))
++            assertTrue(store.acceptGrant(db, forward, own, peer, 100))
++            assertFalse(store.acceptGrant(db, grant(id = ByteArray(16) { 62 }, operation = communicate.operation),
++                own, peer, 100))
++
++            val restarted = MeshStore()
++            assertTrue(restarted.grantBetween(db, own, peer, 100)?.contentEquals(communicate.encoded) == true)
++            assertTrue(restarted.forwardGrantsBetween(db, own, peer, 100).single().contentEquals(forward.encoded))
++            val nextCommunicate = grant(id = ByteArray(16) { 63 }, epoch = 3, operation = communicate.operation)
++            assertEquals(3L, restarted.nextGrantEpoch(db, own, peer, GrantRecord.Operation.COMMUNICATE, 101))
++            assertEquals(null, restarted.grantBetween(db, own, peer, 101))
++            assertEquals(1, restarted.forwardGrantsBetween(db, own, peer, 101).size)
++            restarted.putGrant(db, nextCommunicate)
++            val forwardRevocation = GrantRevocationRecord(forward.id, own, peer, forward.epoch,
++                ByteArray(32) { 64 }, forward.encoded, ByteArray(600) { 65 })
++            val wrongIssuer = GrantRevocationRecord(forward.id, peer, peer, forward.epoch,
++                ByteArray(32) { 64 }, forward.encoded, ByteArray(600) { 65 })
++            assertEquals(GrantRevocationOutcome.REFUSED, restarted.applyGrantRevocation(db, wrongIssuer, 102))
++            assertEquals(GrantRevocationOutcome.APPLIED, restarted.applyGrantRevocation(db, forwardRevocation, 102))
++            assertTrue(restarted.forwardGrantsBetween(db, own, peer, 102).isEmpty())
++            assertTrue(restarted.grantBetween(db, own, peer, 102)?.contentEquals(nextCommunicate.encoded) == true)
++        }
++    }
++
++    @Test
++    fun v33MigrationKeepsOnlyPreviouslyCurrentOperations() {
++        for (case in listOf("live", "revoked", "expired", "duplicate", "reserved")) {
++            world(32).use { db ->
++                val store = MeshStore()
++                store.verifyDevice(db, device(own))
++                store.verifyDevice(db, device(peer), own)
++                val oldCommunicate = grant(id = ByteArray(16) { 61 }, operation = GrantRecord.Operation.COMMUNICATE)
++                val currentForward = grant(epoch = 2, expiry = if (case == "expired") 101 else 1_000)
++                store.putGrant(db, oldCommunicate)
++                store.putGrant(db, currentForward)
++                if (case == "revoked") db.exec("UPDATE mesh_grant SET revoked = 1 WHERE grant_id = ?",
++                    listOf(currentForward.id))
++                if (case == "duplicate") store.putGrant(db, grant(id = ByteArray(16) { 62 }, epoch = 2))
++                val globalEpoch = if (case == "reserved") 3L else 2L
++                db.exec("INSERT INTO mesh_grant_epoch(issuer_role, recipient_role, last_epoch) VALUES (?, ?, ?)",
++                    listOf(own, peer, globalEpoch))
++
++                assertEquals(listOf(33), MigrationRunner(db).migrate())
++                assertEquals(case, globalEpoch, store.grantEpoch(db, own, peer))
++                assertEquals(case, null, store.grantBetween(db, own, peer, 102))
++                assertEquals(case, if (case == "live") 1 else 0,
++                    store.forwardGrantsBetween(db, own, peer, 102).size)
++                assertEquals(case, if (case == "reserved") null else 2L,
++                    db.queryLong("SELECT last_epoch FROM mesh_grant_operation_epoch"))
++                if (case != "reserved") assertThrows {
++                    db.exec("UPDATE mesh_grant_operation_epoch SET last_epoch = 1")
++                }
++            }
++        }
++    }
++
+     @Test
+     fun rollbackStopsForwardingAndChargingUntilTrustedTimeReturns() {
+         world().use { db ->
+diff --git a/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/MessagingRuntime.kt b/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/MessagingRuntime.kt
+index 10c50fa9cde0782ec81433d6e4b7d090d7490da2..53bf7bb6c861acdd6654a138336bba9bba7cdec0 100644
+--- a/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/MessagingRuntime.kt
++++ b/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/MessagingRuntime.kt
+@@ -106,9 +106,8 @@ class MessagingRuntime(
+         esSlots = esSlots,
+     )
+     private val activation = OwnBundleActivation(
+-        database = database,
+         steps = steps,
+-        sync = OwnBundleActivation.SyncPorts(stores.namespaces, stores.capabilities, stores.inbox),
++        inbox = stores.inbox,
+         crypto = crypto,
+         relays = relayResolver,
+         ranks = OwnBundleRank(crypto, envelopes, clock),
+diff --git a/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/OwnBundleActivation.kt b/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/OwnBundleActivation.kt
+index f6c94bdcddb9036d217618281a247be1a1ad8a55..d611658b04784a6b6cc6704894abb5b63dae3df3 100644
+--- a/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/OwnBundleActivation.kt
++++ b/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/OwnBundleActivation.kt
+@@ -1,11 +1,8 @@
+ package org.ghost.messaging.engine
+ 
+-import org.ghost.crypto.bridge.CredentialV3
+ import org.ghost.messaging.port.DmClock
+ import org.ghost.messaging.port.DmCrypto
+-import org.ghost.sync.api.CapabilityKind
+-import org.ghost.sync.api.CapabilitySource
+-import org.ghost.sync.api.Consumer
++import org.ghost.sync.api.Inbox
+ import org.ghost.sync.api.NamespaceId
+ import org.ghost.sync.store.StoreLimits
+ 
+@@ -25,21 +22,14 @@ import org.ghost.sync.store.StoreLimits
+  * commits the new bundle. It does not erase PREKEYS tombstones.
+  */
+ internal class OwnBundleActivation(
+-    private val database: org.ghost.sync.api.SyncDatabase,
+     private val steps: OwnerSteps,
+-    private val sync: SyncPorts,
++    private val inbox: Inbox,
+     private val crypto: DmCrypto,
+     private val relays: RelaySetResolver,
+     private val ranks: OwnBundleRank,
+     private val clock: DmClock,
+     private val cardIndex: Int = 0,
+ ) {
+-    class SyncPorts(
+-        val namespaces: org.ghost.sync.api.Namespaces,
+-        val capabilities: org.ghost.sync.api.Capabilities,
+-        val inbox: org.ghost.sync.api.Inbox,
+-    )
+-
+     private var windowOpenedMono: Long? = null
+ 
+     fun activate(restored: Boolean): OwnerSteps.Result {
+@@ -56,50 +46,13 @@ internal class OwnBundleActivation(
+         val opened = windowOpenedMono ?: clock.monotonicMillis().also { windowOpenedMono = it }
+         val namespace = NamespaceId(own.bundleNamespace)
+ 
+-        // Mint every credential before opening the transaction: a native refusal must not commit a
+-        // half-prepared namespace. The FETCH wire credential occupies sync's READ slot, exactly as
+-        // EST-START installs a contact's bundle-fetch credential.
+-        val credentials = LinkedHashMap<Long, ByteArray>()
+-        for (slot in set) {
+-            val secrets = crypto.ownSecrets(cardIndex, slot.slot)
+-                ?: return OwnerSteps.Result.CRYPTO_UNAVAILABLE
+-            credentials[slot.relay.value] = try {
+-                CredentialV3.credential(
+-                    CredentialV3.Kind.FETCH,
+-                    slot.slot,
+-                    own.bundleNamespace,
+-                    secrets.fetch,
+-                )
+-            } finally {
+-                secrets.clear()
+-            }
+-        }
+-        database.transaction { tx ->
+-            sync.namespaces.register(
+-                tx,
+-                namespace,
+-                Consumer.PREKEYS,
+-                set.map { it.relay }.toSet(),
+-                listen = true,
+-                capabilitySource = CapabilitySource.LOCAL,
+-            )
+-            for (slot in set) {
+-                sync.capabilities.put(
+-                    tx,
+-                    slot.relay,
+-                    namespace,
+-                    CapabilityKind.READ,
+-                    credentials.getValue(slot.relay.value),
+-                    DmTime.ceilHour(now) + EstablishmentSteps.FETCH_CREDENTIAL_LIFETIME_SECONDS,
+-                )
+-            }
+-        }
++        if (!steps.prepareOwnBundleRead(own, set, now)) return OwnerSteps.Result.CRYPTO_UNAVAILABLE
+ 
+-        val tails = sync.inbox.listingTails(namespace)
++        val tails = inbox.listingTails(namespace)
+         for (slot in set) {
+             if ((tails[slot.relay] ?: Long.MIN_VALUE) < opened) return OwnerSteps.Result.SYNC_PENDING
+         }
+-        val blobs = sync.inbox.peek(namespace, StoreLimits.FETCHED_CAP)
++        val blobs = inbox.peek(namespace, StoreLimits.FETCHED_CAP)
+         val rank = ranks.rank(cardIndex, blobs) ?: return OwnerSteps.Result.CRYPTO_UNAVAILABLE
+         val result = steps.activate(restored = restored, offScheduleRank = rank)
+         if (result == OwnerSteps.Result.DONE || result == OwnerSteps.Result.UNCHANGED) {
+diff --git a/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/OwnerSteps.kt b/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/OwnerSteps.kt
+index 58024988663052a6c29c3833428f91dc82581f12..90a68aca42199f4a52aae5bfe912db512f0b859d 100644
+--- a/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/OwnerSteps.kt
++++ b/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/OwnerSteps.kt
+@@ -755,6 +755,52 @@ class OwnerSteps(
+         }
+     }
+ 
++    /**
++     * The owner must register FETCH before a new profile can list its own bundle. Queue that work
++     * through the same redeemed namespace and registration lane used after activation.
++     */
++    internal fun prepareOwnBundleRead(own: DmSessions.OwnCard, slots: List<EsSlot>, now: Long): Boolean {
++        val namespace = NamespaceId(own.bundleNamespace)
++        val week = DmTime.week(now)
++        val work = ArrayList<Pair<SlotVerifiers, ByteArray>>(slots.size)
++        try {
++            for (slot in slots) {
++                val secrets = crypto.ownSecrets(cardIndex, slot.slot) ?: return false
++                try {
++                    val verifier = CredentialV3.verifier(
++                        CredentialV3.Kind.FETCH, slot.slot, own.bundleNamespace, secrets.fetch,
++                    )
++                    val credential = CredentialV3.credential(
++                        CredentialV3.Kind.FETCH, slot.slot, own.bundleNamespace, secrets.fetch,
++                    )
++                    work += SlotVerifiers(slot, mapOf(KeyKind.FETCH to verifier)) to credential
++                } finally {
++                    secrets.clear()
++                }
++            }
++
++            database.transaction { tx ->
++                sync.namespaces.register(tx, namespace, Consumer.PREKEYS, slots.map { it.relay }.toSet(), listen = true)
++                for ((verifiers, credential) in work) {
++                    val relay = verifiers.slot.relay
++                    keepRows(tx, verifiers, namespace, week)
++                    when (readCredentialAction(tx, relay, namespace, week, now)) {
++                        ReadCredential.LEAVE -> continue
++                        ReadCredential.HEAL_AND_PUT -> sync.registrations.rearm(tx, relay, namespace, week)
++                        ReadCredential.PUT -> Unit
++                    }
++                    sync.capabilities.put(
++                        tx, relay, namespace, CapabilityKind.READ, credential,
++                        DmTime.ceilHour(now) + EstablishmentSteps.FETCH_CREDENTIAL_LIFETIME_SECONDS,
++                    )
++                }
++            }
++            return true
++        } finally {
++            work.forEach { (_, credential) -> credential.fill(0) }
++        }
++    }
++
+     /** Every row one relay must hold for [ns] this pass: each period × each kind. */
+     private fun keepRows(tx: SyncTransaction, verifiers: SlotVerifiers, ns: NamespaceId, week: Long): Boolean {
+         var changed = false
+diff --git a/ghost/android/messaging/src/test/kotlin/org/ghost/messaging/MessagingRuntimeTest.kt b/ghost/android/messaging/src/test/kotlin/org/ghost/messaging/MessagingRuntimeTest.kt
+index 8f5aab0c64267ff34cba38273c86ef164ac2b9ef..45c61daec0974d192c38225c472cc6dd2a63e588 100644
+--- a/ghost/android/messaging/src/test/kotlin/org/ghost/messaging/MessagingRuntimeTest.kt
++++ b/ghost/android/messaging/src/test/kotlin/org/ghost/messaging/MessagingRuntimeTest.kt
+@@ -473,6 +473,37 @@ class MessagingRuntimeTest {
+         assertTrue(dmSelfExists())
+     }
+ 
++    @Test
++    fun activationQueuesTheOwnersFetchRegistrationsBeforePublishing() {
++        runtime.unlock(::root)
++        assertEquals(ActivationOutcome.SYNC_PENDING, runtime.messaging.onActivated())
++        val relays = ownBundleRelays()
++        assertTrue(relays.isNotEmpty())
++        val namespace = ownBundleNamespace()
++        val week = org.ghost.messaging.engine.DmTime.week(clock.nowEpochSeconds())
++
++        fun pendingFetchRelays(): List<Long> {
++            val result = mutableListOf<Long>()
++            sql.query(
++                "SELECT relay_id FROM relay_key_registration " +
++                    "WHERE namespace_id = ? AND period_id = ? AND kind = 'fetch' AND state = 'pending' ORDER BY relay_id",
++                listOf(namespace.toByteArray(), week),
++            ) { result += it.long(0) }
++            return result
++        }
++
++        assertEquals(relays.map { it.value }, pendingFetchRelays())
++        val work = stores.capabilities.needed().filter {
++            it.namespace == namespace && it.kind == org.ghost.sync.api.CapabilityKind.WRITE
++        }
++        assertEquals(relays.toSet(), work.map { it.relay }.toSet())
++        assertTrue(work.all { it.source == org.ghost.sync.api.CapabilitySource.REDEEM })
++        assertEquals(ActivationOutcome.SYNC_PENDING, runtime.messaging.onActivated())
++        assertEquals(relays.map { it.value }, pendingFetchRelays())
++        assertFalse(dmSelfExists())
++        assertEquals(0, bundleOps())
++    }
++
+     @Test
+     fun aMissingOwnBundleTailBlocksPublicationUntilALaterRetry() {
+         runtime.unlock(::root)
+diff --git a/ghost/android/storage/src/main/kotlin/org/ghost/storage/MeshSchema.kt b/ghost/android/storage/src/main/kotlin/org/ghost/storage/MeshSchema.kt
+index b89bca7b7911a719fc1f0b306a6b1fcab277ef63..e973a49dc7ce88a99ddc2c4de9c130d45a4cf0ac 100644
+--- a/ghost/android/storage/src/main/kotlin/org/ghost/storage/MeshSchema.kt
++++ b/ghost/android/storage/src/main/kotlin/org/ghost/storage/MeshSchema.kt
+@@ -5,7 +5,7 @@ internal object MeshSchema {
+     val tables = setOf(
+         "verified_device", "mesh_grant", "mesh_queue", "mesh_transfer", "mesh_receipt", "mesh_policy",
+         "voice_descriptor", "mesh_delivery_attempt", "mesh_delivery_counter", "mesh_grant_epoch",
+-        "mesh_grant_revocation", "mesh_copy_slot",
++        "mesh_grant_revocation", "mesh_copy_slot", "mesh_grant_operation_epoch",
+     )
+ 
+     /** Declarations consumed by the whole-database time/residue audits, not decorative metadata. */
+@@ -14,16 +14,17 @@ internal object MeshSchema {
+         "mesh_queue.next_retry_seconds", "mesh_receipt.commit_seconds", "mesh_policy.last_wall_seconds",
+         "mesh_grant.window_started_seconds", "mesh_copy_slot.expiry_seconds",
+         "voice_descriptor.expire_at_seconds", "mesh_policy.max_time_seen",
++        "mesh_delivery_counter.terminal_expiry_seconds",
+     )
+     val epochColumns = setOf("mesh_grant.epoch", "verified_device.device_epoch", "mesh_policy.own_device_epoch",
+-        "mesh_grant_epoch.last_epoch", "mesh_grant_revocation.revoked_epoch")
++        "mesh_grant_epoch.last_epoch", "mesh_grant_operation_epoch.last_epoch", "mesh_grant_revocation.revoked_epoch")
+     val notTimes = mapOf("voice_descriptor.duration_ms" to "Opus duration in milliseconds, not a timestamp")
+ 
+     val rules = setOf(
+         "mesh_queue_global_budget", "mesh_queue_grant_budget", "mesh_grant_revocation",
+         "verified_device_epoch", "mesh_policy_rollback", "mesh_delivery_counter_terminal",
+         "mesh_grant_epoch_monotone", "mesh_policy_max_time", "mesh_grant_revocation_immutable",
+-        "mesh_copy_slot_immutable",
++        "mesh_copy_slot_immutable", "mesh_grant_operation_epoch_monotone",
+     )
+     val guards = tables.map { "${it}_no_replace" }.toSet()
+     val indexes = setOf("idx_mesh_queue_due", "idx_mesh_grant_devices", "idx_mesh_copy_slot_expiry")
+@@ -231,6 +232,32 @@ internal object MeshSchema {
+                 BEGIN SELECT RAISE(ABORT, 'grant revocation certificate is immutable'); END""",
+     )
+ 
++    /** Keep the global admission epoch and track the current epoch of each operation separately. */
++    fun grantOperationEpochMigration(): List<String> = listOf(
++        """CREATE TABLE mesh_grant_operation_epoch (
++                  issuer_role BLOB NOT NULL CHECK (length(issuer_role) = 32),
++                  recipient_role BLOB NOT NULL CHECK (length(recipient_role) = 32),
++                  operation TEXT NOT NULL CHECK (operation IN ('communicate', 'forward', 'gateway')),
++                  last_epoch INTEGER NOT NULL CHECK (typeof(last_epoch) = 'integer' AND last_epoch >= 0),
++                  PRIMARY KEY (issuer_role, recipient_role, operation),
++                  FOREIGN KEY (issuer_role, recipient_role) REFERENCES mesh_grant_epoch(issuer_role, recipient_role)
++                    ON DELETE CASCADE
++                ) WITHOUT ROWID""",
++        // Previously superseded grants stay inactive after an upgrade.
++        """INSERT INTO mesh_grant_operation_epoch(issuer_role, recipient_role, operation, last_epoch)
++                SELECT DISTINCT h.issuer_role, h.recipient_role, g.operation, h.last_epoch
++                  FROM mesh_grant_epoch h
++                  JOIN verified_device issuer ON issuer.role_public = h.issuer_role
++                  JOIN verified_device recipient ON recipient.role_public = h.recipient_role
++                  JOIN mesh_grant g ON g.issuer_device = issuer.device_id
++                    AND g.recipient_device = recipient.device_id AND g.epoch = h.last_epoch""",
++        noReplace("mesh_grant_operation_epoch", "issuer_role = NEW.issuer_role AND " +
++            "recipient_role = NEW.recipient_role AND operation = NEW.operation"),
++        """CREATE TRIGGER mesh_grant_operation_epoch_monotone BEFORE UPDATE OF last_epoch ON mesh_grant_operation_epoch
++                WHEN NEW.last_epoch < OLD.last_epoch
++                BEGIN SELECT RAISE(ABORT, 'operation grant epoch cannot roll back'); END""",
++    )
++
+     /**
+      * D5: at most two stable outgoing-copy peers per inner, independently of retry and grant rotation.
+      * Legacy backfill uses only outgoing transfer rows that still join their queue object. In particular,
+diff --git a/ghost/android/storage/src/main/kotlin/org/ghost/storage/RekeySqlStore.kt b/ghost/android/storage/src/main/kotlin/org/ghost/storage/RekeySqlStore.kt
+index 4b6660c04cf910e199b737e2af6867365f380c54..3526ffc57eb84dc24336d90ec6fb7ec419174a89 100644
+--- a/ghost/android/storage/src/main/kotlin/org/ghost/storage/RekeySqlStore.kt
++++ b/ghost/android/storage/src/main/kotlin/org/ghost/storage/RekeySqlStore.kt
+@@ -14,11 +14,11 @@ class RekeySqlStore(
+ ) : RekeyRecordStore {
+     override fun read(name: String): ByteArray? {
+         checkedName(name)
+-        val target = realColumn(name)
+-        return if (target == null) {
+-            sql.queryBlob("SELECT envelope FROM rekey_artifact WHERE name = ?", listOf(name))
+-        } else {
+-            sql.queryBlob("SELECT ${target.second} FROM ${target.first} WHERE id = 1")
++        return when (name) {
++            DM_CONTENT -> sql.queryBlob("SELECT content_key_wrapped FROM dm_self WHERE id = 1")
++            DM_STATE -> sql.queryBlob("SELECT state_key_wrapped FROM dm_self WHERE id = 1")
++            MLS_STATE -> sql.queryBlob("SELECT state_key_wrapped FROM mls_self WHERE id = 1")
++            else -> sql.queryBlob("SELECT envelope FROM rekey_artifact WHERE name = ?", listOf(name))
+         }
+     }
+ 
+@@ -66,7 +66,10 @@ class RekeySqlStore(
+     }
+ 
+     private fun checkedName(name: String) {
+-        require(name.isNotEmpty() && name.toByteArray(Charsets.UTF_8).size <= 128 && name.all { it in '!'..'~' }) {
++        require(
++            name.isNotEmpty() && name.toByteArray(Charsets.UTF_8).size <= 128 &&
++                name.all { it in '!'..'~' } && '/' !in name && '\\' !in name && name != "." && name != "..",
++        ) {
+             "invalid rekey record name"
+         }
+     }
+diff --git a/ghost/android/storage/src/main/kotlin/org/ghost/storage/Schema.kt b/ghost/android/storage/src/main/kotlin/org/ghost/storage/Schema.kt
+index 033dc8b7e679b33d3ae551d5c544fac8567d2a98..edb79f99c848b46613ebd317bfe6f0a8b4e7c304 100644
+--- a/ghost/android/storage/src/main/kotlin/org/ghost/storage/Schema.kt
++++ b/ghost/android/storage/src/main/kotlin/org/ghost/storage/Schema.kt
+@@ -349,7 +349,7 @@ private fun replaceGuardSql(table: String, conflict: String): String =
+  * path of a timer change could be folded into the `dm_outbound_item` rebuild this way).
+  */
+ object Schema {
+-    const val CURRENT_VERSION = 32
++    const val CURRENT_VERSION = 33
+ 
+     class Migration(val version: Int, val statements: List<String>)
+ 
+@@ -1256,6 +1256,7 @@ object Schema {
+                 *MeshSchema.copySlotMigration().toTypedArray(),
+             ),
+         ),
++        Migration(version = 33, statements = MeshSchema.grantOperationEpochMigration()),
+     )
+ 
+     /** Forward candidate + old backup, or a direct restore of the backup after a partial/corrupt commit. */
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/AvatarSchemaMigrationTest.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/AvatarSchemaMigrationTest.kt
+index 839123175c94e4e859f9c574088e5cb7e130b022..8da71556787fe4f2d5982f8d6c06de9bbe279c4b 100644
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/AvatarSchemaMigrationTest.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/AvatarSchemaMigrationTest.kt
+@@ -16,9 +16,9 @@ class AvatarSchemaMigrationTest {
+                 "INSERT INTO profile_scope(kind, scope_id, name_env, avatar_object) VALUES (1, ?, ?, ?)",
+                 listOf(ByteArray(32), ByteArray(29) { 2 }, ByteArray(16) { 3 }),
+             )
+-            assertEquals(listOf(24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((24..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             MigrationRunner(db).verifyIntegrity()
+-            assertEquals(32, db.userVersion)
++            assertEquals(Schema.CURRENT_VERSION, db.userVersion)
+             assertEquals(1L, db.queryLong("SELECT count(*) FROM profile_scope"))
+             assertEquals(0L, db.queryLong("SELECT count(*) FROM profile_avatar"))
+             assertNull(db.queryLong("PRAGMA foreign_key_check"))
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/ChannelBookmarkRepositoryTest.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/ChannelBookmarkRepositoryTest.kt
+index 98af151e8e7522a07cd7223bd6b424cfc8942a01..bd3668b8b46b43c6549bc35edaca879d9d2907ef 100644
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/ChannelBookmarkRepositoryTest.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/ChannelBookmarkRepositoryTest.kt
+@@ -55,8 +55,8 @@ class ChannelBookmarkRepositoryTest {
+             val channel = ByteArray(32) { 7 }
+             channel(db, channel)
+             ChannelLocalStateRepository(db).setForumMode(channel, false)
+-            assertEquals(listOf(27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
+-            assertEquals(32, db.userVersion)
++            assertEquals((27..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
++            assertEquals(Schema.CURRENT_VERSION, db.userVersion)
+             assertEquals(false, ChannelLocalStateRepository(db).forumMode(channel))
+             assertEquals(0L, db.queryLong("SELECT count(*) FROM ch_bookmark"))
+             assertEquals(0L, db.queryLong("SELECT count(*) FROM ch_follow"))
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/ChannelFollowRepositoryTest.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/ChannelFollowRepositoryTest.kt
+index 832f60a2e0183788caad2eb071d799003698c5b8..97867470e6884142c0cf3975e803a470e50bdd11 100644
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/ChannelFollowRepositoryTest.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/ChannelFollowRepositoryTest.kt
+@@ -75,8 +75,8 @@ class ChannelFollowRepositoryTest {
+             channel(db, channel)
+             post(db, channel, postId)
+             ChannelBookmarkRepository(db).set(channel, postId, true)
+-            assertEquals(listOf(28, 29, 30, 31, 32), MigrationRunner(db).migrate())
+-            assertEquals(32, db.userVersion)
++            assertEquals((28..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
++            assertEquals(Schema.CURRENT_VERSION, db.userVersion)
+             assertEquals(listOf(postId.toList()), ChannelBookmarkRepository(db).list(channel).map { it.toList() })
+             assertEquals(0L, db.queryLong("SELECT count(*) FROM ch_follow"))
+             assertEquals(null, db.queryLong("PRAGMA foreign_key_check"))
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/ChannelLocalStateRepositoryTest.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/ChannelLocalStateRepositoryTest.kt
+index 04ee24ef340bfbaa610ea5ae3f5caf4af1d056e8..1577720f42728fc0e2243f3c3308d507a37fe036 100644
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/ChannelLocalStateRepositoryTest.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/ChannelLocalStateRepositoryTest.kt
+@@ -41,8 +41,8 @@ class ChannelLocalStateRepositoryTest {
+             MigrationRunner(db, Schema.migrations.filter { it.version <= 25 }).migrate()
+             val channel = ByteArray(32) { 7 }
+             channel(db, channel)
+-            assertEquals(listOf(26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
+-            assertEquals(32, db.userVersion)
++            assertEquals((26..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
++            assertEquals(Schema.CURRENT_VERSION, db.userVersion)
+             assertEquals(1L, db.queryLong("SELECT count(*) FROM ch_channel"))
+             assertNull(ChannelLocalStateRepository(db).forumMode(channel))
+             assertNull(db.queryLong("PRAGMA foreign_key_check"))
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/ChannelTriggersTest.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/ChannelTriggersTest.kt
+index d78349a0f1f07a0da252cfc4fb32d1c4bbc87adc..96dbfd7fe93e8d036bb5e9b1821aabe8ca3357ad 100644
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/ChannelTriggersTest.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/ChannelTriggersTest.kt
+@@ -698,9 +698,9 @@ class ChannelTriggersTest {
+     @Test
+     fun theChannelStateKeyIsWrittenOnceAndNeverRewritten() = ChannelFixture().use { f ->
+         f.put("mls_self")
+-        val message = "the channel state key is written once"
++        val message = "changes only through a staged rekey"
+         f.refuses("mls_self_fixed", message, "UPDATE mls_self SET state_key_wrapped = ?", chBytes(48, 9))
+-        f.refuses("mls_self_fixed", message, "UPDATE mls_self SET id = 1")
++        f.refuses("mls_self_fixed", message, "UPDATE mls_self SET id = 2")
+         f.db.rejects("CHECK constraint failed", "INSERT INTO mls_self(id, state_key_wrapped) VALUES (2, ?)", chBytes(48, 9))
+         assertEquals(1L, f.count("mls_self"))
+         // the key goes with the database: a delete is the wipe's, and a new key may follow it
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/DmForensicResidueTest.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/DmForensicResidueTest.kt
+index fa84be712784bc2e7ba9b3344e39327875646cc0..6d70519df36ceb0554b6247ba11b158c17467bce 100644
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/DmForensicResidueTest.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/DmForensicResidueTest.kt
+@@ -578,11 +578,11 @@ class DmForensicResidueTest {
+                 "ui_settings.biometric", "ui_settings.notif_mode", "ui_settings.notif_lockscreen",
+                 "ui_settings.theme", "ui_settings.dynamic_color", "ui_settings.a11y_hide",
+                 "ui_settings.onboarding_step", "ui_settings.backup_verified", "ui_settings.ime_warned",
+-                "ui_settings.disclosures_v",
++                "ui_settings.disclosures_v", "ui_settings.journey", "ui_settings.restore_step",
+                 // MESH policy is explicit user configuration and monotonic rollback state, never message content.
+                 "mesh_policy.singleton", "mesh_policy.mode", "mesh_policy.forwarding", "mesh_policy.gateway",
+                 "mesh_policy.last_wall_seconds", "mesh_policy.clock_trusted", "mesh_policy.own_device_epoch",
+-                "mesh_policy.forwarding_bytes",
++                "mesh_policy.forwarding_bytes", "mesh_policy.max_time_seen",
+             ),
+             db.nonNullColumns(),
+         )
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/IntroSchemaMigrationTest.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/IntroSchemaMigrationTest.kt
+index 2577554c01fdc5b1ba78fd211decb143e8cc4fcd..4abe22c0728b3a10a2f6eba006ef99a6c2b1215b 100644
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/IntroSchemaMigrationTest.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/IntroSchemaMigrationTest.kt
+@@ -22,9 +22,9 @@ class IntroSchemaMigrationTest {
+                 listOf(ByteArray(16) { 6 }, ByteArray(32) { 7 }, ByteArray(32) { 8 }, ByteArray(32) { 9 }),
+             )
+ 
+-            assertEquals(listOf(15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((15..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             MigrationRunner(db).verifyIntegrity()
+-            assertEquals(32, db.userVersion)
++            assertEquals(Schema.CURRENT_VERSION, db.userVersion)
+             assertEquals(0L, db.queryLong("SELECT count(*) FROM profile_scope"))
+             var pending = 0
+             db.query(
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration10Test.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration10Test.kt
+index 76fc6ef5a4bf214559fb2afb233db6aee191f28b..e3d34ceb3fcf8260e193259d470b7b3ce237d4a0 100644
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration10Test.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration10Test.kt
+@@ -44,7 +44,7 @@ class Migration10Test {
+     fun anUpgradeTakesMigration10() {
+         JdbcSqlExecutor().use { db ->
+             MigrationRunner(db, upToV9).migrate()
+-            assertEquals(listOf(10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((10..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             assertEquals(1L, db.queryLong("SELECT count(*) FROM ui_settings"))
+         }
+     }
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration31Test.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration31Test.kt
+index 9ff35742f58433f9bca8d2a10c27e0a653187dd1..96a46ae692c39551b0a9ce838cfe961e947bc09a 100644
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration31Test.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration31Test.kt
+@@ -10,7 +10,7 @@ class Migration31Test {
+     fun freshInstallHasSeparatedJourneyDefaults() {
+         JdbcSqlExecutor().use { db ->
+             MigrationRunner(db).migrate()
+-            assertEquals(32, db.userVersion)
++            assertEquals(Schema.CURRENT_VERSION, db.userVersion)
+             assertEquals(0L, db.queryLong("SELECT journey FROM ui_settings WHERE id = 1"))
+             assertEquals(0L, db.queryLong("SELECT restore_step FROM ui_settings WHERE id = 1"))
+         }
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration32Test.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration32Test.kt
+index 273a8ae45815825fad88f2b6d6c8e08101253681..1c1c20b532bd986ede3888f7776e2063b00c9f77 100644
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration32Test.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration32Test.kt
+@@ -29,10 +29,10 @@ class Migration32Test {
+             MigrationRunner(db, Schema.migrations.filter { it.version <= 31 }).migrate()
+             seedListed(db)
+ 
+-            assertEquals(listOf(32), MigrationRunner(db).migrate())
++            assertEquals(listOf(32, 33), MigrationRunner(db).migrate())
+             MigrationRunner(db).verifyIntegrity()
+ 
+-            assertEquals(32, db.userVersion)
++            assertEquals(Schema.CURRENT_VERSION, db.userVersion)
+             assertEquals("listed", db.queryString("SELECT state FROM inbox_blob"))
+             assertNull(db.queryBlob("SELECT local_object_id FROM inbox_blob"))
+             assertEquals(0L, db.queryLong("SELECT count(*) FROM mesh_delivery_attempt"))
+@@ -85,7 +85,7 @@ class Migration32Test {
+                 listOf(ByteArray(16) { 69 }, deviceA, deviceB, ByteArray(300) { 70 }))
+             db.exec("UPDATE mesh_policy SET last_wall_seconds = 200 WHERE singleton = 1")
+ 
+-            assertEquals(listOf(32), MigrationRunner(db).migrate())
++            assertEquals(listOf(32, 33), MigrationRunner(db).migrate())
+ 
+             assertEquals(7L, db.queryLong("SELECT last_epoch FROM mesh_grant_epoch"))
+             assertArrayEquals(roleA, db.queryBlob("SELECT issuer_role FROM mesh_grant_epoch"))
+@@ -167,7 +167,7 @@ class Migration32Test {
+             assertEquals(4L, db.queryLong("SELECT count(*) FROM mesh_queue"))
+             assertEquals(9L, db.queryLong("SELECT count(*) FROM mesh_transfer"))
+ 
+-            assertEquals(listOf(32), MigrationRunner(db).migrate())
++            assertEquals(listOf(32, 33), MigrationRunner(db).migrate())
+             MigrationRunner(db).verifyIntegrity()
+ 
+             // Three legacy retries of one peer become one durable slot, not three copy identities.
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration4Test.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration4Test.kt
+index 47aabfad7c20d46da7e4e9f03ab4837db55adc05..7fd2a7eb6f713b29c11354b0c2a51352bd2309f5 100644
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration4Test.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration4Test.kt
+@@ -136,7 +136,7 @@ class Migration4Test {
+         assertEquals(3, beforeOps.size)
+         assertEquals(6, beforeDeliveries.size)
+ 
+-        assertEquals(listOf(4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++        assertEquals((4..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+         MigrationRunner(db).verifyIntegrity()
+ 
+         // Trigger and index rows are identical by (type, name, sql); the two table rows differ in
+@@ -205,7 +205,7 @@ class Migration4Test {
+             listOf(bytes(32, 1), hash(3)),
+         )
+ 
+-        assertEquals(listOf(4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++        assertEquals((4..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+         MigrationRunner(db).verifyIntegrity()
+ 
+         val fetched = db.queryLong("SELECT relay_expiry_hour FROM inbox_blob WHERE blob_hash = ?", listOf(hash(1)))
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration5TriggerTransitionsTest.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration5TriggerTransitionsTest.kt
+index 090e4af5a7142bf69ec388ac59f69b9ea7b19dd1..6e3fb6c54025c72b258b617e1c406bd762a5145c 100644
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration5TriggerTransitionsTest.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration5TriggerTransitionsTest.kt
+@@ -247,14 +247,15 @@ class Migration5TriggerTransitionsTest {
+                 "card_index" to 1,
+             ),
+             changeable = mapOf(
+-                "content_key_wrapped" to bytes(60, 9),
+-                "state_key_wrapped" to bytes(60, 9),
+                 "expiry_clock_minute" to 120L,
+                 "accept_after_minute" to 600L,
+                 "bundle_week" to 2870L,
+                 "bundle_published_week" to 2870L,
+             ),
+-            otherwiseRuled = emptyMap(),
++            otherwiseRuled = mapOf(
++                "content_key_wrapped" to "DM key envelopes change only through a staged rekey",
++                "state_key_wrapped" to "DM key envelopes change only through a staged rekey",
++            ),
+         )
+         // And the two monotonic columns still are: `dm_self_monotonic` is a separate trigger.
+         db.rejects("never go backwards", "UPDATE dm_self SET bundle_week = 2869 WHERE id = 1")
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration8Test.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration8Test.kt
+index 709b7ad6788c088989eae6dac3bb54f78254a185..2c5ea07f544a951f8a1fe822c2eb45e50023976c 100644
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration8Test.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration8Test.kt
+@@ -207,7 +207,7 @@ class Migration8Test {
+         assertEquals(4, before.getValue("dm_outbound_item").size)
+         assertEquals(3, before.getValue("dm_outbound_op").size)
+         for (table in MediaSchema.v1Tables) assertEquals("$table is empty before the migration", emptyList<String>(), before.getValue(table))
+-        assertEquals(listOf(8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++        assertEquals((8..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+         MigrationRunner(db).verifyIntegrity()
+         assertEquals(Schema.CURRENT_VERSION, db.userVersion)
+         val after = db.dump()
+@@ -390,8 +390,20 @@ class Migration8Test {
+             val untouched = v7.first.filterValues {
+                 it.substringBefore('|') !in MediaSchema.rebuilt && it.substringBefore('|') !in MediaSchema.v1Tables
+             } - "table dm_scheduled" - "table sync_namespace" - "table dm_intro_issued" -
+-                "table ch_post" - "table ch_pending_post"
+-            for ((key, text) in untouched) assertEquals(key, text, now[key])
++                "table ch_post" - "table ch_pending_post" - "table inbox_blob"
++            for ((key, text) in untouched) {
++                if (key == "trigger mls_self_fixed") {
++                    val backup = "EXISTS (SELECT 1 FROM rekey_artifact WHERE name = 'mls-self.state.rekey-old')"
++                    val candidate = "EXISTS (SELECT 1 FROM rekey_artifact WHERE name = 'mls-self.state.rekey-new' AND envelope = NEW.state_key_wrapped)"
++                    val prior = "EXISTS (SELECT 1 FROM rekey_artifact WHERE name = 'mls-self.state.rekey-old' AND envelope = NEW.state_key_wrapped)"
++                    val gate = "WHEN NEW.id IS NOT OLD.id OR (NEW.state_key_wrapped IS NOT OLD.state_key_wrapped AND NOT (($backup AND $candidate) OR $prior))"
++                    val oldBody = "BEGIN SELECT RAISE(ABORT, 'the channel state key is written once and never rewritten'); END"
++                    val expectedMls = text.replace(oldBody, "$gate BEGIN SELECT RAISE(ABORT, 'the channel state key changes only through a staged rekey'); END")
++                    assertEquals(key, expectedMls, now[key])
++                } else {
++                    assertEquals(key, text, now[key])
++                }
++            }
+             var expectedScheduled = v7.first.getValue("table dm_scheduled")
+             for ((old, new) in scheduledChanges) {
+                 assertEquals("table dm_scheduled: the old text of a change occurs once", 2, expectedScheduled.split(old).size)
+@@ -400,15 +412,28 @@ class Migration8Test {
+             assertEquals("table dm_scheduled", expectedScheduled, now["table dm_scheduled"])
+             fun assertAdditiveColumn(table: String, column: String) {
+                 val old = v7.first.getValue(table)
+-                val marker = ") WITHOUT ROWID"
+-                assertEquals("$table: one table terminator", 2, old.split(marker).size)
+-                assertEquals(table, old.replace(marker, ", $column$marker"), now[table])
++                val expected = if (table == "table inbox_blob") {
++                    val marker = "CHECK ((state = 'fetched') = (ciphertext IS NOT NULL))"
++                    assertEquals("$table: one state check", 2, old.split(marker).size)
++                    val expectedInbox = old.replace(marker, "$column, $marker")
++                    assertEquals(table, expectedInbox, now[table])
++                    null
++                } else {
++                    val marker = ") WITHOUT ROWID"
++                    assertEquals("$table: one table terminator", 2, old.split(marker).size)
++                    old.replace(marker, ", $column$marker")
++                }
++                if (expected != null) assertEquals(table, expected, now[table])
+             }
+             assertAdditiveColumn(
+                 "table sync_namespace",
+                 "separate_registration INTEGER NOT NULL DEFAULT 0 " +
+                     "CHECK (typeof(separate_registration) = 'integer' AND separate_registration IN (0, 1))",
+             )
++            assertAdditiveColumn(
++                "table inbox_blob",
++                "local_object_id BLOB CHECK (local_object_id IS NULL OR (typeof(local_object_id) = 'blob' AND length(local_object_id) = 16))",
++            )
+             for ((table, old, new) in listOf(
+                 Triple("table ch_post", "kind IN (1, 2)", "kind IN (1, 2, 8)"),
+                 Triple("table ch_pending_post", "kind BETWEEN 1 AND 7", "kind BETWEEN 1 AND 9"),
+@@ -420,7 +445,7 @@ class Migration8Test {
+             val added = now.keys - v7.first.keys
+             // v9 (Phase 12 transports §6.3) lands in the same run and adds exactly the one table.
+             assertEquals(
+-                MediaSchema.tables + MediaSchema.indexes + MediaSchema.rules + MediaSchema.guards + MeshSchema.objects + setOf("transport_bridge", "ui_settings", "ui_lock", "ui_crash", "upd_state", "upd_staged", "dm_intro_request", "dm_intro_outgoing", "dm_intro_issued", "dm_intro_read", "profile_scope", "ch_persona", "ch_persona_no_replace", "upd_state_write_once", "upd_state_monotonic", "upd_state_no_delete", "upd_staged_one_row", "dm_persona", "dm_persona_seq", "profile_avatar", "dm_persona_no_replace", "dm_persona_seq_no_replace", "profile_avatar_no_replace", "profile_avatar_match_insert", "profile_avatar_immutable", "profile_scope_avatar_retires", "idx_profile_avatar_object", "dm_avatar_revision", "dm_avatar_revision_no_replace", "dm_avatar_revision_match_insert", "dm_avatar_revision_match_update", "dm_avatar_revision_monotone", "dm_contact_avatar_delete", "ch_local_preference", "ch_bookmark", "ch_follow", "ch_local_preference_no_replace"),
++                MediaSchema.tables + MediaSchema.indexes + MediaSchema.rules + MediaSchema.guards + MeshSchema.objects + setOf("transport_bridge", "ui_settings", "ui_lock", "ui_crash", "upd_state", "upd_staged", "dm_intro_request", "dm_intro_outgoing", "dm_intro_issued", "dm_intro_read", "profile_scope", "ch_persona", "ch_persona_no_replace", "upd_state_write_once", "upd_state_monotonic", "upd_state_no_delete", "upd_staged_one_row", "dm_persona", "dm_persona_seq", "profile_avatar", "dm_persona_no_replace", "dm_persona_seq_no_replace", "profile_avatar_no_replace", "profile_avatar_match_insert", "profile_avatar_immutable", "profile_scope_avatar_retires", "idx_profile_avatar_object", "dm_avatar_revision", "dm_avatar_revision_no_replace", "dm_avatar_revision_match_insert", "dm_avatar_revision_match_update", "dm_avatar_revision_monotone", "dm_contact_avatar_delete", "ch_local_preference", "ch_bookmark", "ch_follow", "ch_local_preference_no_replace", "rekey_artifact", "rekey_artifact_no_replace", "dm_self_rekey", "inbox_blob_local_object_identity"),
+                 added.map { it.substringAfter(' ') }.filter { !it.startsWith("sqlite_autoindex") }.toSet(),
+             )
+             assertEquals(
+@@ -586,7 +611,7 @@ class Migration8Test {
+                 // Once the tables are emptied the same runner finishes (media_blobs first: the child).
+                 db.exec("DELETE FROM media_blobs")
+                 db.exec("DELETE FROM media")
+-                assertEquals(listOf(8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++                assertEquals((8..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+                 MigrationRunner(db).verifyIntegrity()
+             }
+         }
+@@ -603,7 +628,7 @@ class Migration8Test {
+         assertEquals(schema, db.schemaSnapshot())
+         assertEquals(rows, db.dump())
+         db.exec("PRAGMA legacy_alter_table = OFF")
+-        assertEquals(listOf(8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++        assertEquals((8..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+     }
+ 
+     /**
+@@ -622,7 +647,7 @@ class Migration8Test {
+         assertEquals(schema, db.schemaSnapshot())
+         assertEquals(rows, db.dump())
+         db.exec("DELETE FROM dm_reaction WHERE target_id = ?", listOf(bytes(16, 0xEE)))
+-        assertEquals(listOf(8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++        assertEquals((8..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+     }
+ 
+     /**
+@@ -648,7 +673,7 @@ class Migration8Test {
+         assertEquals(rows, db.dump())
+         assertFalse(db.inTransaction)
+         db.exec("DELETE FROM namespace_relay WHERE namespace_id = ?", listOf(bytes(32, 0xEE)))
+-        assertEquals(listOf(8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++        assertEquals((8..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+         assertNull(db.queryLong("PRAGMA foreign_key_check"))
+     }
+ 
+@@ -683,7 +708,7 @@ class Migration8Test {
+                 assertFalse(db.inTransaction)
+                 // A half-migrated database is refused, never used; then the same runner finishes the job.
+                 assertThrows(IllegalStateException::class.java) { MigrationRunner(db).verifyIntegrity() }
+-                assertEquals("statement $i", listOf(8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++                assertEquals("statement $i", (8..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+                 MigrationRunner(db).verifyIntegrity()
+                 assertEquals("statement $i", expected.first, db.schemaSnapshot())
+                 assertEquals("statement $i", expected.second, db.dump())
+@@ -696,7 +721,7 @@ class Migration8Test {
+             assertEquals(7, db.userVersion)
+             assertEquals(schema, db.schemaSnapshot())
+             assertEquals(rows, db.dump())
+-            assertEquals(listOf(8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((8..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             assertEquals(expected.second, db.dump())
+         }
+         // §15.3's SCN-MF close-out: the migration enumeration above covered every statement of
+@@ -741,7 +766,7 @@ class Migration8Test {
+                 assertEquals(rows, db.dump())
+                 assertFalse("dm_message_v8" in db.queryNames("table"))
+                 assertFalse("media_object" in db.queryNames("table"))
+-                assertEquals(listOf(8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++                assertEquals((8..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+                 MigrationRunner(db).verifyIntegrity()
+                 assertEquals(1L, db.queryLong("SELECT count(*) FROM dm_reaction"))
+             }
+@@ -759,7 +784,7 @@ class Migration8Test {
+             applied
+         }
+         populatedV7().use { db ->
+-            assertEquals(listOf(8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), helperOpen(db))
++            assertEquals((8..Schema.CURRENT_VERSION).toList(), helperOpen(db))
+             MigrationRunner(db).verifyIntegrity()
+             assertEquals(MediaSchema.tables, db.queryNames("table").filter { it.startsWith("media_") }.toSet())
+         }
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/PersonaSchemaMigrationTest.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/PersonaSchemaMigrationTest.kt
+index 2fd94bd98e04e50d1530f5247d9ddecf0cc5d3e3..f30f0e52d55cb02ed6ff46c9f7dbc074ccdc5d99 100644
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/PersonaSchemaMigrationTest.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/PersonaSchemaMigrationTest.kt
+@@ -26,9 +26,9 @@ class PersonaSchemaMigrationTest {
+             )
+             assertNull(db.queryLong("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ch_persona'"))
+ 
+-            assertEquals(listOf(22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((22..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             MigrationRunner(db).verifyIntegrity()
+-            assertEquals(32, db.userVersion)
++            assertEquals(Schema.CURRENT_VERSION, db.userVersion)
+             assertEquals(1L, db.queryLong("SELECT count(*) FROM profile_scope"))
+             assertEquals(0L, db.queryLong("SELECT count(*) FROM ch_persona"))
+             assertEquals(1L, db.queryLong("SELECT count(*) FROM ch_pending_post WHERE kind = 8"))
+@@ -96,9 +96,9 @@ class PersonaSchemaMigrationTest {
+                 listOf(item, contact),
+             )
+ 
+-            assertEquals(listOf(23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((23..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             MigrationRunner(db).verifyIntegrity()
+-            assertEquals(32, db.userVersion)
++            assertEquals(Schema.CURRENT_VERSION, db.userVersion)
+             assertEquals(1L, db.queryLong("SELECT count(*) FROM dm_outbound_item WHERE kind = 4 AND control_attempts = 2"))
+             assertEquals(1L, db.queryLong("SELECT count(*) FROM dm_outbound_op"))
+             assertEquals(1L, db.queryLong("SELECT count(*) FROM dm_pending_send"))
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/ProfileRepositoryTest.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/ProfileRepositoryTest.kt
+index 2410cea09d555c80c1c7378aea304045de5624e2..e07db177515110f08cba6377e48e87136965407d 100644
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/ProfileRepositoryTest.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/ProfileRepositoryTest.kt
+@@ -96,9 +96,9 @@ class ProfileRepositoryTest {
+             )
+             assertNull(db.queryLong("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'profile_scope'"))
+ 
+-            assertEquals(listOf(21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((21..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             MigrationRunner(db).verifyIntegrity()
+-            assertEquals(32, db.userVersion)
++            assertEquals(Schema.CURRENT_VERSION, db.userVersion)
+             assertEquals(1L, db.queryLong("SELECT count(*) FROM ch_channel"))
+             assertEquals(0L, db.queryLong("SELECT count(*) FROM profile_scope"))
+             assertNull(db.queryLong("PRAGMA foreign_key_check"))
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/RekeySqlStoreTest.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/RekeySqlStoreTest.kt
+index 2452b480457dccfe787aa7717719adc5e0741812..0289b816ac4e80076c0fc61103011c597f5c64d5 100644
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/RekeySqlStoreTest.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/RekeySqlStoreTest.kt
+@@ -22,9 +22,9 @@ class RekeySqlStoreTest {
+                 listOf(ByteArray(32), ByteArray(29) { 2 }),
+             )
+ 
+-            assertEquals(listOf(29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((29..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             MigrationRunner(db).verifyIntegrity()
+-            assertEquals(32, db.userVersion)
++            assertEquals(Schema.CURRENT_VERSION, db.userVersion)
+             assertEquals(1L, db.queryLong("SELECT count(*) FROM profile_scope"))
+             assertEquals(0L, db.queryLong("SELECT count(*) FROM rekey_artifact"))
+             assertNull(db.queryLong("PRAGMA foreign_key_check"))
+@@ -110,21 +110,27 @@ class RekeySqlStoreTest {
+     fun checkpointFailureIsReportedAfterCommitAndInvalidInputNeverWrites() {
+         JdbcSqlExecutor().use { db ->
+             MigrationRunner(db).migrate()
+-            val store = RekeySqlStore(db, checkpoint = { false })
++            var checkpoints = 0
++            val store = RekeySqlStore(db, checkpoint = { checkpoints++; false })
+             assertThrows(IOException::class.java) {
+                 store.writeDurably("record", byteArrayOf(3))
+             }
+             // The commit already happened; the caller must recover, not assume rollback.
+             assertArrayEquals(byteArrayOf(3), store.read("record"))
++            assertEquals(1, checkpoints)
+ 
+-            for (name in listOf("", "../outside", "a/b")) {
++            val invalidNames = listOf("", ".", "..", "../outside", "a/b", "a\\b", "key/child")
++            for (name in invalidNames) {
++                assertThrows(IllegalArgumentException::class.java) { store.read(name) }
+                 assertThrows(IllegalArgumentException::class.java) {
+                     store.writeDurably(name, byteArrayOf(1))
+                 }
++                assertThrows(IllegalArgumentException::class.java) { store.deleteDurably(name) }
+             }
+             assertThrows(IllegalArgumentException::class.java) {
+                 store.writeDurably("oversize", ByteArray(4_097))
+             }
++            assertEquals(1, checkpoints)
+             assertEquals(0L, db.queryLong("SELECT count(*) FROM rekey_artifact WHERE name <> 'record'"))
+         }
+     }
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/ReplaceGuardsTest.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/ReplaceGuardsTest.kt
+index 60f925b1598ec45787c56d7d9014cfe05835bc33..d7db014f8e3e13e5b09510abee62cbb51689b785 100644
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/ReplaceGuardsTest.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/ReplaceGuardsTest.kt
+@@ -129,6 +129,7 @@ class ReplaceGuardsTest {
+             "ch_local_preference",
+             // v12: INSERT-only MESH tables are guarded too; the other three have UPDATE rules.
+             "mesh_queue", "mesh_transfer", "mesh_receipt", "voice_descriptor",
++            "rekey_artifact", "mesh_delivery_attempt",
+         )
+         assertEquals(guardedWithoutRules, guarded - withRules)
+         assertEquals(ChannelSchema.tables - ChannelSchema.unguarded, guarded.filter { it in ChannelSchema.tables }.toSet())
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/SchemaAndMigrationTest.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/SchemaAndMigrationTest.kt
+index ba352cbfc007a17bc31cf55b49c3e0932d5023e5..17934e627597c1b995c1a21c5181e549db54be70 100644
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/SchemaAndMigrationTest.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/SchemaAndMigrationTest.kt
+@@ -255,7 +255,7 @@ class SchemaAndMigrationTest {
+     fun freshDatabaseMigratesToCurrentVersionWithAllTables() {
+         fresh().use { db ->
+             val applied = MigrationRunner(db).migrate()
+-            assertEquals(listOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), applied)
++            assertEquals((1..Schema.CURRENT_VERSION).toList(), applied)
+             assertEquals(Schema.CURRENT_VERSION, db.userVersion)
+             MigrationRunner(db).verifyIntegrity()
+             assertEquals(Schema.expectedTables, db.names("table"))
+@@ -263,7 +263,7 @@ class SchemaAndMigrationTest {
+             // Migration 7 has 38 rules and 26 guards; ADR-71 adds the current-persona REPLACE guard.
+             // Migration 8 (Phase 11 S3) adds 14 rules and 5 REPLACE guards of the media tables.
+             // ADR-71's current avatar binding adds match insert/update, monotone, contact cleanup and REPLACE guard.
+-            assertEquals(34 + 6 + 16 + 18 + 4 + 38 + 27 + 4 + 14 + 5 + 4 + 6 + 5 + 1 + 1 + MeshSchema.rules.size + MeshSchema.guards.size, Schema.expectedTriggers.size)
++            assertEquals(34 + 6 + 16 + 18 + 4 + 38 + 27 + 4 + 14 + 5 + 4 + 6 + 5 + 1 + 1 + 2 + MeshSchema.rules.size + MeshSchema.guards.size, Schema.expectedTriggers.size)
+             assertTrue(Schema.expectedTables.containsAll(v3Tables))
+             assertTrue(Schema.expectedTables.containsAll(v4Tables))
+             assertTrue(Schema.expectedTables.containsAll(v5Tables))
+@@ -362,8 +362,8 @@ class SchemaAndMigrationTest {
+ 
+     @Test
+     fun currentVersionIsTheLastMigration() {
+-        assertEquals(32, Schema.CURRENT_VERSION)
+-        assertEquals(listOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), Schema.migrations.map { it.version })
++        assertEquals(33, Schema.CURRENT_VERSION)
++        assertEquals((1..33).toList(), Schema.migrations.map { it.version })
+         assertEquals(Schema.CURRENT_VERSION, Schema.migrations.maxOf { it.version })
+     }
+ 
+@@ -393,7 +393,7 @@ class SchemaAndMigrationTest {
+     fun v1DatabaseWithDataMigratesToCurrentAndKeepsIt() {
+         atV1().use { db ->
+             seedV1Data(db)
+-            assertEquals(listOf(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((2..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             MigrationRunner(db).verifyIntegrity()
+             assertV1DataIntact(db)
+             assertEquals(Schema.expectedTables, db.names("table"))
+@@ -403,7 +403,7 @@ class SchemaAndMigrationTest {
+     @Test
+     fun v2DatabaseWithDataMigratesToCurrentAndKeepsIt() {
+         atV2WithData().use { db ->
+-            assertEquals(listOf(3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((3..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             MigrationRunner(db).verifyIntegrity()
+             assertV1DataIntact(db)
+             assertV2DataIntact(db)
+@@ -436,7 +436,7 @@ class SchemaAndMigrationTest {
+                 // Recovery path: once the tables are empty the migration succeeds (children first,
+                 // so no cascade of a parent hides a row the guard would have caught).
+                 for (empty in v1DmTables) db.exec("DELETE FROM $empty")
+-                assertEquals(table, listOf(4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++                assertEquals(table, (4..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+                 MigrationRunner(db).verifyIntegrity()
+                 assertV1DataIntact(db)
+                 assertV2DataIntact(db)
+@@ -478,7 +478,7 @@ class SchemaAndMigrationTest {
+                 // Recovery path: once the tables are empty the migration succeeds (children first, so no
+                 // cascade of the parent hides a row the guard would have caught).
+                 for (empty in v1ChannelTables.reversed()) db.exec("DELETE FROM $empty")
+-                assertEquals(table, listOf(7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++                assertEquals(table, (7..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+                 MigrationRunner(db).verifyIntegrity()
+                 for (gone in v1ChannelTables) assertFalse(gone, gone in db.names("table"))
+                 assertV1DataIntact(db)
+@@ -529,7 +529,7 @@ class SchemaAndMigrationTest {
+             assertEquals(3, db.userVersion)
+             assertEquals(before, db.schemaSnapshot())
+             db.exec("PRAGMA legacy_alter_table = OFF")
+-            assertEquals(listOf(4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((4..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             MigrationRunner(db).verifyIntegrity()
+             assertV2DataIntact(db)
+         }
+@@ -552,7 +552,7 @@ class SchemaAndMigrationTest {
+             assertV1DataIntact(db)
+             // Recovery path: once the table is empty the migration succeeds.
+             db.exec("DELETE FROM relay_queue")
+-            assertEquals(listOf(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((2..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             assertV1DataIntact(db)
+         }
+     }
+@@ -586,7 +586,7 @@ class SchemaAndMigrationTest {
+                 assertThrows(IllegalStateException::class.java) { MigrationRunner(db).verifyIntegrity() }
+                 // Recovery path: once the table is empty the migration succeeds.
+                 db.exec("DELETE FROM $table")
+-                assertEquals(listOf(3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++                assertEquals((3..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+                 MigrationRunner(db).verifyIntegrity()
+                 assertV1DataIntact(db)
+                 assertV2DataIntact(db)
+@@ -641,7 +641,7 @@ class SchemaAndMigrationTest {
+                 assertEquals("statement $i", before, db.schemaSnapshot())
+                 assertV1DataIntact(db)
+                 assertFalse(db.inTransaction)
+-                assertEquals(listOf(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++                assertEquals((2..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+                 MigrationRunner(db).verifyIntegrity()
+                 assertV1DataIntact(db)
+             }
+@@ -652,7 +652,7 @@ class SchemaAndMigrationTest {
+             assertThrows(IllegalStateException::class.java) { MigrationRunner(FailOnVersionBump(db, 2)).migrate() }
+             assertEquals(1, db.userVersion)
+             assertEquals(before, db.schemaSnapshot())
+-            assertEquals(listOf(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((2..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+         }
+     }
+ 
+@@ -669,7 +669,7 @@ class SchemaAndMigrationTest {
+                 assertV1DataIntact(db)
+                 assertV2DataIntact(db)
+                 assertFalse(db.inTransaction)
+-                assertEquals(listOf(3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++                assertEquals((3..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+                 MigrationRunner(db).verifyIntegrity()
+                 assertV1DataIntact(db)
+                 assertV2DataIntact(db)
+@@ -680,7 +680,7 @@ class SchemaAndMigrationTest {
+             assertThrows(IllegalStateException::class.java) { MigrationRunner(FailOnVersionBump(db, 3)).migrate() }
+             assertEquals(2, db.userVersion)
+             assertEquals(before, db.schemaSnapshot())
+-            assertEquals(listOf(3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((3..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             assertV2DataIntact(db)
+         }
+     }
+@@ -700,7 +700,7 @@ class SchemaAndMigrationTest {
+                 assertV1DataIntact(db)
+                 assertV2DataIntact(db)
+                 assertFalse(db.inTransaction)
+-                assertEquals(listOf(4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++                assertEquals((4..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+                 MigrationRunner(db).verifyIntegrity()
+                 assertV1DataIntact(db)
+                 assertV2DataIntact(db)
+@@ -711,7 +711,7 @@ class SchemaAndMigrationTest {
+             assertThrows(IllegalStateException::class.java) { MigrationRunner(FailOnVersionBump(db, 4)).migrate() }
+             assertEquals(3, db.userVersion)
+             assertEquals(before, db.schemaSnapshot())
+-            assertEquals(listOf(4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((4..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             assertV2DataIntact(db)
+         }
+     }
+@@ -734,7 +734,7 @@ class SchemaAndMigrationTest {
+                 assertFalse(db.inTransaction)
+                 // Until the upgrade completes the database is refused, and then it migrates again.
+                 assertThrows(IllegalStateException::class.java) { MigrationRunner(db).verifyIntegrity() }
+-                assertEquals(listOf(5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++                assertEquals((5..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+                 MigrationRunner(db).verifyIntegrity()
+                 assertV1DataIntact(db)
+                 assertV2DataIntact(db)
+@@ -745,7 +745,7 @@ class SchemaAndMigrationTest {
+             assertThrows(IllegalStateException::class.java) { MigrationRunner(FailOnVersionBump(db, 5)).migrate() }
+             assertEquals(4, db.userVersion)
+             assertEquals(before, db.schemaSnapshot())
+-            assertEquals(listOf(5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((5..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             assertV2DataIntact(db)
+         }
+     }
+@@ -772,7 +772,7 @@ class SchemaAndMigrationTest {
+                 assertFalse(db.inTransaction)
+                 // Until the upgrade completes the database is refused, and then it migrates again.
+                 assertThrows(IllegalStateException::class.java) { MigrationRunner(db).verifyIntegrity() }
+-                assertEquals(listOf(6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++                assertEquals((6..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+                 MigrationRunner(db).verifyIntegrity()
+                 assertV1DataIntact(db)
+                 assertV2DataIntact(db)
+@@ -783,7 +783,7 @@ class SchemaAndMigrationTest {
+             assertThrows(IllegalStateException::class.java) { MigrationRunner(FailOnVersionBump(db, 6)).migrate() }
+             assertEquals(5, db.userVersion)
+             assertEquals(before, db.schemaSnapshot())
+-            assertEquals(listOf(6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((6..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             assertV2DataIntact(db)
+         }
+     }
+@@ -805,7 +805,7 @@ class SchemaAndMigrationTest {
+                 assertV1DataIntact(db)
+                 // Until the upgrade completes, the database is refused.
+                 assertThrows(IllegalStateException::class.java) { MigrationRunner(db).verifyIntegrity() }
+-                assertEquals(listOf(3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++                assertEquals((3..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+                 MigrationRunner(db).verifyIntegrity()
+             }
+         }
+@@ -821,7 +821,7 @@ class SchemaAndMigrationTest {
+             assertTrue("rollback must remove partially created tables, found $tables", tables.isEmpty())
+             // Recovery path: the same runner succeeds once the fault is gone.
+             db.failOnStatementContaining = null
+-            assertEquals(listOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((1..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+         }
+     }
+ 
+@@ -835,18 +835,18 @@ class SchemaAndMigrationTest {
+             applied
+         }
+         fresh().use { db ->
+-            assertEquals(listOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), helperOpen(db))
++            assertEquals((1..Schema.CURRENT_VERSION).toList(), helperOpen(db))
+             MigrationRunner(db).verifyIntegrity()
+             assertEquals(emptyList<Int>(), MigrationRunner(db).migrate())
+         }
+         atV1().use { db ->
+             seedV1Data(db)
+-            assertEquals(listOf(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), helperOpen(db))
++            assertEquals((2..Schema.CURRENT_VERSION).toList(), helperOpen(db))
+             MigrationRunner(db).verifyIntegrity()
+             assertV1DataIntact(db)
+         }
+         atV2WithData().use { db ->
+-            assertEquals(listOf(3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), helperOpen(db))
++            assertEquals((3..Schema.CURRENT_VERSION).toList(), helperOpen(db))
+             MigrationRunner(db).verifyIntegrity()
+             assertV1DataIntact(db)
+             assertV2DataIntact(db)
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/TopicSchemaMigrationTest.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/TopicSchemaMigrationTest.kt
+index ec7148d8c892981e149a51746f7781a637564ecc..345b5490526bea5903a507eb99d5a33a6381d263 100644
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/TopicSchemaMigrationTest.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/TopicSchemaMigrationTest.kt
+@@ -20,9 +20,9 @@ class TopicSchemaMigrationTest {
+             )
+             pending(db, 2, 1)
+ 
+-            assertEquals(listOf(20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((20..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             MigrationRunner(db).verifyIntegrity()
+-            assertEquals(32, db.userVersion)
++            assertEquals(Schema.CURRENT_VERSION, db.userVersion)
+             assertEquals(0L, db.queryLong("SELECT count(*) FROM profile_scope"))
+             assertEquals(1L, db.queryLong("SELECT count(*) FROM ch_post WHERE kind = 1"))
+             assertEquals(1L, db.queryLong("SELECT count(*) FROM ch_reaction"))
+diff --git a/ghost/android/transport-local/src/main/AndroidManifest.xml b/ghost/android/transport-local/src/main/AndroidManifest.xml
+index b908c8a329349c678934de63e49984c8a93234da..a530abd34739e46451c6466ba13979b4d4953478 100644
+--- a/ghost/android/transport-local/src/main/AndroidManifest.xml
++++ b/ghost/android/transport-local/src/main/AndroidManifest.xml
+@@ -3,4 +3,6 @@
+     <uses-feature android:name="android.hardware.wifi.aware" android:required="false" />
+     <uses-feature android:name="android.hardware.wifi.direct" android:required="false" />
+     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
++    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
++    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+ </manifest>
+diff --git a/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/LocalLink.kt b/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/LocalLink.kt
+index 534f89582202f293464cd0f92f212c386c01daa8..9785fac699f659088df770cb6b804140c5b68f32 100644
+--- a/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/LocalLink.kt
++++ b/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/LocalLink.kt
+@@ -1,6 +1,7 @@
+ package org.ghost.transport.local
+ 
+ import android.net.Network
++import android.os.SystemClock
+ import android.system.Os
+ import android.system.OsConstants
+ import android.system.StructTimeval
+@@ -9,6 +10,8 @@ import java.io.DataOutputStream
+ import java.io.FileDescriptor
+ import java.io.FileInputStream
+ import java.io.FileOutputStream
++import java.io.InterruptedIOException
++import java.net.ConnectException
+ import java.net.InetSocketAddress
+ import java.net.Socket
+ 
+@@ -67,17 +70,34 @@ class LocalLink private constructor(
+     companion object {
+         const val CONNECT_TIMEOUT_MS = 15_000
+ 
+-        fun connect(network: Network, endpoint: LocalEndpoint, authorizer: EndpointAuthorizer): LocalLink {
++        fun connect(network: Network, endpoint: LocalEndpoint, authorizer: EndpointAuthorizer,
++            isCurrent: () -> Boolean = { true }): LocalLink {
+             require(authorizer.isAuthorized(network, endpoint)) { "endpoint is not authorized on this network" }
++            val address = InetSocketAddress(endpoint.address, endpoint.port)
++            val deadline = SystemClock.elapsedRealtime() + CONNECT_TIMEOUT_MS
++            // Wi-Fi Aware can announce the path to the initiator before the peer binds its socket.
++            // Retrying a refused connection uses the original endpoint, network and deadline.
++            while (isCurrent()) {
++                val remaining = deadline - SystemClock.elapsedRealtime()
++                if (remaining <= 0L) throw java.net.SocketTimeoutException("local connection deadline expired")
++                try {
++                    return connectOnce(network, address, remaining.toInt())
++                } catch (e: ConnectException) {
++                    val delay = deadline - SystemClock.elapsedRealtime()
++                    if (delay <= 0L) throw e
++                    Thread.sleep(minOf(200L, delay))
++                }
++            }
++            throw InterruptedIOException("local connection is no longer current")
++        }
++
++        private fun connectOnce(network: Network, address: InetSocketAddress, timeoutMillis: Int): LocalLink {
+             val socket = network.socketFactory.createSocket()
+             try {
+                 network.bindSocket(socket)
+-                socket.connect(InetSocketAddress(endpoint.address, endpoint.port), CONNECT_TIMEOUT_MS)
++                socket.connect(address, timeoutMillis)
+                 return LocalLink(socket)
+-            } catch (e: RuntimeException) {
+-                runCatching { socket.close() }
+-                throw e
+-            } catch (e: java.io.IOException) {
++            } catch (e: Exception) {
+                 runCatching { socket.close() }
+                 throw e
+             }
+diff --git a/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/MeshHelloWire.kt b/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/MeshHelloWire.kt
+index 4463a1dd18cb87358d13ca79fc26ea0b000b4840..5dd12792e548a2bcc60cc85663b55d35ed2803fe 100644
+--- a/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/MeshHelloWire.kt
++++ b/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/MeshHelloWire.kt
+@@ -24,7 +24,7 @@ class MeshHelloData(versions: List<Long>) {
+         DataOutputStream(out).use { data ->
+             data.writeByte(FORMAT_VERSION)
+             data.writeByte(versions.size)
+-            versions.forEach(data::writeIntFromUnsigned)
++            versions.forEach { data.writeInt(it.toInt()) }
+         }
+         return out.toByteArray()
+     }
+@@ -66,6 +66,5 @@ class MeshHelloData(versions: List<Long>) {
+             return selected
+         }
+ 
+-        private fun DataOutputStream.writeIntFromUnsigned(value: Long) = writeInt(value.toInt())
+     }
+ }
+diff --git a/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/MeshLinkSession.kt b/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/MeshLinkSession.kt
+index 45fc1a91b5ed679f2b6416f2384f0b628e08c94f..dbb416d8b52c1f3b030ca783b87a33ac0c72da71 100644
+--- a/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/MeshLinkSession.kt
++++ b/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/MeshLinkSession.kt
+@@ -76,7 +76,7 @@ class MeshLinkSession private constructor(
+     fun sendFrame(frame: MeshFrame) {
+         check(!terminated.get()) { "mesh session is closed" }
+         try {
+-            resourceGate.readLock.withLock {
++            resourceGate.readLock().withLock {
+                 check(!terminated.get()) { "mesh session is closed" }
+                 val id = ByteArray(16).also(random::nextBytes)
+                 MeshFragmentation.split(frame, id).forEach { sendEncrypted(it.encode()) }
+@@ -91,7 +91,7 @@ class MeshLinkSession private constructor(
+ 
+     fun receiveFrame(): MeshFrame {
+         check(!terminated.get()) { "mesh session is closed" }
+-        return resourceGate.readLock.withLock {
++        return resourceGate.readLock().withLock {
+             check(!terminated.get()) { "mesh session is closed" }
+             while (true) {
+                 val encrypted = LocalPackets.read(link)
+@@ -145,7 +145,7 @@ class MeshLinkSession private constructor(
+     /** Close the link to unblock native I/O, then wait for active calls before releasing resources. */
+     fun abort() {
+         interrupt()
+-        resourceGate.writeLock.withLock { closeResources() }
++        resourceGate.writeLock().withLock { closeResources() }
+     }
+ 
+     companion object {
+diff --git a/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/WifiAwareAdapter.kt b/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/WifiAwareAdapter.kt
+index 3b2f967fbfaa821bbeab8005323411ed27ac45d1..57d05374d349de1c8b34b975da1b7f44f6dc6775 100644
+--- a/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/WifiAwareAdapter.kt
++++ b/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/WifiAwareAdapter.kt
+@@ -20,17 +20,21 @@ import android.net.wifi.aware.WifiAwareNetworkSpecifier
+ import android.net.wifi.aware.WifiAwareSession
+ import android.os.Handler
+ import android.os.HandlerThread
+-import java.net.InetAddress // Numeric OS-provided local addresses only; no DNS or hostnames.
+-import java.util.concurrent.atomic.AtomicReference
++import java.net.Inet6Address
++import java.net.InetAddress
++import java.net.NetworkInterface
++import java.net.SocketException
++import java.security.MessageDigest
+ 
+-/** A verified-network candidate: Android supplies the peer's scoped address; no DNS or LAN scan occurs. */
++/** Android supplies the endpoints for this network. The mesh session still authenticates the peer. */
+ class AwareLink(val network: Network, val ownAddress: InetAddress, val peer: LocalEndpoint) {
+     override fun toString(): String = "AwareLink(redacted)"
+ }
+ 
+-/** Wi-Fi Aware publish/subscribe and a TCP data-path for one explicit, visible rendezvous. */
++/** One visible Wi-Fi Aware rendezvous between the mesh initiator and responder. */
+ class WifiAwareAdapter(
+     context: Context,
++    private val initiator: Boolean,
+     private val onLink: (AwareLink) -> Unit,
+     private val onLost: () -> Unit = {},
+ ) : LocalRadioAdapter {
+@@ -38,52 +42,57 @@ class WifiAwareAdapter(
+         ?: throw IllegalStateException("Wi-Fi Aware is unavailable")
+     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
+         ?: throw IllegalStateException("connectivity is unavailable")
+-    private val session = AtomicReference<WifiAwareSession?>()
+     private val thread = HandlerThread("ghost-local-discovery").apply { start() }
+     private val handler = Handler(thread.looper)
+ 
+-    /*
+-     * All lifecycle and candidate state is guarded by lock. onLink also runs under this reentrant
+-     * monitor: a concurrent stop() waits for an in-flight onLink, no onLink starts after stop()
+-     * returns, and onLink may reenter stop() without deadlocking. onLost is invoked outside lock
+-     * to avoid service-monitor/adapter-lock inversion; the service stopIfCurrent(generation) check
+-     * makes a late onLost a safe no-op when stop intervened. Android unregister/close operations
+-     * in stop() use snapshots outside the synchronized block.
+-     */
++    // onLink runs under lock so stop waits for delivery. onLost calls back outside the lock.
+     private val lock = Any()
+-    private val discoveries = mutableSetOf<DiscoverySession>()
+-    private val requests = mutableSetOf<ConnectivityManager.NetworkCallback>()
+-    private val peers = mutableSetOf<PeerHandle>()
+-    private val links = mutableMapOf<Network, PendingLink>()
+     private var running = false
+-
+-    private data class PendingLink(
+-        val peer: InetAddress,
+-        val port: Int,
+-        val own: InetAddress? = null,
+-        val emitted: Boolean = false,
+-    )
++    private var closed = false
++    private var attached: WifiAwareSession? = null
++    private var discovery: DiscoverySession? = null
++    private var selectedPeer: PeerHandle? = null
++    private var request: ConnectivityManager.NetworkCallback? = null
+ 
+     override fun startDiscovery(ephemeralServiceId: ByteArray) {
+         require(ephemeralServiceId.size == 16) { "ephemeral service id must be 16 bytes" }
+         synchronized(lock) {
+             if (running) return
+-            if (!manager.isAvailable) throw IllegalStateException("Wi-Fi Aware is not currently available")
++            check(!closed && manager.isAvailable) { "Wi-Fi Aware is not currently available" }
+             running = true
+         }
++        // The controller zeroes its input as soon as startDiscovery returns. The name disclosed
++        // during discovery and the PSK are independently derived from the agreed grant rendezvous.
++        val serviceName = derive(ephemeralServiceId, "ghost-aware-service-v1")
++        val passphrase = derive(ephemeralServiceId, "ghost-aware-psk-v1")
+         try {
+             manager.attach(object : AttachCallback() {
+-                override fun onAttached(attached: WifiAwareSession) {
++                override fun onAttached(session: WifiAwareSession) {
+                     val accepted = synchronized(lock) {
+-                        if (!running) false else {
+-                            session.set(attached)
++                        if (running) {
++                            attached = session
+                             true
++                        } else false
++                    }
++                    if (!accepted) {
++                        session.close()
++                        return
++                    }
++                    val callback = discoveryCallback(passphrase)
++                    try {
++                        if (initiator) {
++                            session.subscribe(SubscribeConfig.Builder().setServiceName(serviceName).build(),
++                                callback, handler)
++                        } else {
++                            session.publish(PublishConfig.Builder().setServiceName(serviceName).build(),
++                                callback, handler)
+                         }
++                    } catch (_: RuntimeException) {
++                        fail()
+                     }
+-                    if (!accepted) { attached.close(); return }
+-                    startSessions(attached, ephemeralServiceId.copyOf())
+                 }
+-                override fun onAttachFailed() { stop() }
++
++                override fun onAttachFailed() = fail()
+             }, handler)
+         } catch (e: RuntimeException) {
+             stop()
+@@ -91,151 +100,153 @@ class WifiAwareAdapter(
+         }
+     }
+ 
+-    private fun startSessions(attached: WifiAwareSession, serviceId: ByteArray) {
+-        val serviceName = serviceId.joinToString("") { "%02x".format(it) }
+-        try {
+-            attached.publish(PublishConfig.Builder().setServiceName(serviceName).build(),
+-                object : DiscoverySessionCallback() {
+-                    override fun onPublishStarted(publishDiscoverySession: PublishDiscoverySession) {
+-                        val accepted = synchronized(lock) {
+-                            if (!running) false else {
+-                                discoveries += publishDiscoverySession
+-                                true
+-                            }
+-                        }
+-                        if (!accepted) publishDiscoverySession.close()
+-                    }
+-                }, handler)
+-            attached.subscribe(SubscribeConfig.Builder().setServiceName(serviceName).build(),
+-                object : DiscoverySessionCallback() {
+-                    override fun onSubscribeStarted(subscribeDiscoverySession: SubscribeDiscoverySession) {
+-                        val accepted = synchronized(lock) {
+-                            if (!running) false else {
+-                                discoveries += subscribeDiscoverySession
+-                                true
+-                            }
+-                        }
+-                        if (!accepted) subscribeDiscoverySession.close()
+-                    }
+-                    override fun onServiceDiscovered(
+-                        peerHandle: PeerHandle,
+-                        serviceSpecificInfo: ByteArray?,
+-                        matchFilter: List<ByteArray>?,
+-                    ) {
+-                        val accepted = synchronized(lock) {
+-                            running && peers.size < 4 && peers.add(peerHandle)
+-                        }
+-                        if (!accepted) return
+-                        requestLink(peerHandle)
+-                    }
+-                }, handler)
+-        } catch (e: RuntimeException) {
+-            stop()
+-            throw e
+-        } finally {
+-            serviceId.fill(0)
++    private fun discoveryCallback(passphrase: String) = object : DiscoverySessionCallback() {
++        override fun onPublishStarted(session: PublishDiscoverySession) = saveSession(session)
++        override fun onSubscribeStarted(session: SubscribeDiscoverySession) = saveSession(session)
++        override fun onSessionConfigFailed() = fail()
++
++        override fun onServiceDiscovered(peer: PeerHandle, info: ByteArray?, filter: List<ByteArray>?) {
++            if (!initiator) return
++            val session = selectPeer(peer) ?: return
++            attempt { session.sendMessage(peer, HELLO_ID, HELLO) }
++        }
++
++        override fun onMessageReceived(peer: PeerHandle, message: ByteArray) {
++            if (initiator) {
++                val session = synchronized(lock) {
++                    discovery?.takeIf { running && selectedPeer == peer && request == null }
++                } ?: return
++                if (message.contentEquals(READY)) attempt { requestLink(session, peer, passphrase) }
++            } else {
++                if (!message.contentEquals(HELLO)) return
++                val session = selectPeer(peer) ?: return
++                attempt {
++                    if (requestLink(session, peer, passphrase)) session.sendMessage(peer, READY_ID, READY)
++                }
++            }
+         }
++
++        override fun onMessageSendFailed(messageId: Int) = fail()
+     }
+ 
+-    private fun requestLink(peer: PeerHandle) {
+-        val discovery = synchronized(lock) {
+-            if (!running) null else discoveries.filterIsInstance<SubscribeDiscoverySession>().lastOrNull()
+-        } ?: return
+-        val specifier = WifiAwareNetworkSpecifier.Builder(discovery, peer)
+-            .setPort(AWARE_TCP_PORT)
+-            .setTransportProtocol(TCP_PROTOCOL)
+-            .build()
+-        val request = NetworkRequest.Builder()
+-            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+-            .setNetworkSpecifier(specifier)
++    private fun saveSession(session: DiscoverySession) {
++        val accepted = synchronized(lock) {
++            if (running) {
++                discovery = session
++                true
++            } else false
++        }
++        if (!accepted) session.close()
++    }
++
++    private fun selectPeer(peer: PeerHandle): DiscoverySession? = synchronized(lock) {
++        if (!running || selectedPeer != null) return@synchronized null
++        discovery?.also { selectedPeer = peer }
++    }
++
++    private fun requestLink(session: DiscoverySession, peer: PeerHandle, passphrase: String): Boolean {
++        val specifier = WifiAwareNetworkSpecifier.Builder(session, peer).setPskPassphrase(passphrase)
++        if (!initiator) specifier.setPort(AWARE_TCP_PORT).setTransportProtocol(TCP_PROTOCOL)
++        val networkRequest = NetworkRequest.Builder()
++            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
++            .setNetworkSpecifier(specifier.build())
+             .build()
+         val callback = object : ConnectivityManager.NetworkCallback() {
++            private var remote: Inet6Address? = null
++            private var own: Inet6Address? = null
++            private var interfaceIndex: Int = 0
++            private var emitted = false
++
+             override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+-                synchronized(lock) {
+-                    if (!running) return
+-                    val info = capabilities.transportInfo as? WifiAwareNetworkInfo ?: return
+-                    val address = info.peerIpv6Addr ?: return
+-                    if (!LocalEndpoint.isAllowedAddress(address) || info.port != AWARE_TCP_PORT) return
+-                    val previous = links[network]
+-                    val samePeer = previous != null && previous.peer == address && previous.port == info.port
+-                    links[network] = PendingLink(
+-                        peer = address,
+-                        port = info.port,
+-                        own = previous?.own,
+-                        emitted = samePeer && previous?.emitted == true,
+-                    )
+-                }
+-                maybeEmit(network)
++                val info = capabilities.transportInfo as? WifiAwareNetworkInfo ?: return
++                if (initiator && (info.port != AWARE_TCP_PORT || info.transportProtocol != TCP_PROTOCOL)) return
++                remote = info.peerIpv6Addr?.takeIf { it.isLinkLocalAddress }
++                emitIfReady(network)
+             }
++
+             override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
+-                synchronized(lock) {
+-                    if (!running) return
+-                    val pending = links[network] ?: return
+-                    val own = properties.linkAddresses.map { it.address }.firstOrNull {
+-                        LocalEndpoint.isAllowedAddress(it) && it.address.size == pending.peer.address.size
+-                    } ?: return
+-                    links[network] = pending.copy(
+-                        own = own,
+-                        emitted = pending.emitted && pending.own == own,
+-                    )
++                own = properties.linkAddresses.asSequence().mapNotNull { it.address as? Inet6Address }
++                    .firstOrNull { it.isLinkLocalAddress }
++                // LinkProperties may supply fe80:: without a scope. The NDP interface is the
++                // only valid zone for both link-local socket addresses, including the listener.
++                interfaceIndex = try {
++                    properties.interfaceName?.let { NetworkInterface.getByName(it)?.index } ?: 0
++                } catch (_: SocketException) {
++                    0
+                 }
+-                maybeEmit(network)
++                emitIfReady(network)
+             }
+-            override fun onLost(network: Network) {
+-                val notify = synchronized(lock) {
+-                    val knownCandidate = links.remove(network) != null
+-                    running && knownCandidate
++
++            private fun emitIfReady(network: Network) {
++                val local = own ?: return
++                val address = remote ?: return
++                if (interfaceIndex <= 0) return
++                val scopedLocal = Inet6Address.getByAddress(null, local.address, interfaceIndex)
++                val scopedPeer = Inet6Address.getByAddress(null, address.address, interfaceIndex)
++                synchronized(lock) {
++                    if (!running || emitted) return
++                    emitted = true
++                    onLink(AwareLink(network, scopedLocal, LocalEndpoint(scopedPeer, AWARE_TCP_PORT)))
+                 }
+-                if (notify) onLost()
+             }
++
++            override fun onLost(network: Network) = fail()
++            override fun onUnavailable() = fail()
++        }
++        synchronized(lock) {
++            if (!running || request != null) return false
++            connectivity.requestNetwork(networkRequest, callback, handler, REQUEST_TIMEOUT_MS)
++            request = callback
++            return true
+         }
++    }
++
++    private inline fun attempt(operation: () -> Unit) {
+         try {
+-            connectivity.requestNetwork(request, callback, handler)
+-            val accepted = synchronized(lock) {
+-                if (!running) false else {
+-                    requests += callback
+-                    true
+-                }
+-            }
+-            if (!accepted) runCatching { connectivity.unregisterNetworkCallback(callback) }
+-        } catch (e: RuntimeException) {
+-            synchronized(lock) {
+-                requests.remove(callback)
+-                peers.remove(peer)
+-            }
+-            throw e
++            operation()
++        } catch (_: RuntimeException) {
++            fail()
+         }
+     }
+ 
+-    private fun maybeEmit(network: Network) {
+-        synchronized(lock) {
+-            if (!running) return
+-            val pending = links[network] ?: return
+-            val own = pending.own ?: return
+-            if (pending.emitted) return
+-            links[network] = pending.copy(emitted = true)
+-            onLink(AwareLink(network, own, LocalEndpoint(pending.peer, pending.port)))
++    private fun fail() {
++        if (synchronized(lock) { running }) {
++            stop()
++            onLost()
+         }
+     }
+ 
+     override fun stop() {
+-        val (requestSnapshot, discoverySnapshot, attached) = synchronized(lock) {
++        val (callback, session, aware) = synchronized(lock) {
++            if (closed) return
+             running = false
+-            val snapshots = Triple(requests.toList(), discoveries.toList(), session.getAndSet(null))
+-            requests.clear()
+-            discoveries.clear()
+-            peers.clear()
+-            links.clear()
+-            snapshots
++            closed = true
++            Triple(request, discovery, attached).also {
++                request = null
++                discovery = null
++                attached = null
++                selectedPeer = null
++            }
+         }
+-        requestSnapshot.forEach { runCatching { connectivity.unregisterNetworkCallback(it) } }
+-        discoverySnapshot.forEach { runCatching { it.close() } }
+-        attached?.close()
++        callback?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }
++        session?.let { runCatching { it.close() } }
++        aware?.let { runCatching { it.close() } }
+         thread.quitSafely()
+     }
+ 
+     companion object {
+         const val AWARE_TCP_PORT = 41_873
+         private const val TCP_PROTOCOL = 6
++        private const val REQUEST_TIMEOUT_MS = 15_000
++        private const val HELLO_ID = 1
++        private const val READY_ID = 2
++        private val HELLO = byteArrayOf(HELLO_ID.toByte())
++        private val READY = byteArrayOf(READY_ID.toByte())
++
++        private fun derive(rendezvous: ByteArray, domain: String): String {
++            val digest = MessageDigest.getInstance("SHA-256")
++            digest.update(domain.toByteArray(Charsets.US_ASCII))
++            return digest.digest(rendezvous).take(16).joinToString("") { "%02x".format(it) }
++        }
+     }
+ }
+diff --git a/ghost/android/transport-local/src/test/kotlin/org/ghost/transport/local/HandshakeAdmissionTest.kt b/ghost/android/transport-local/src/test/kotlin/org/ghost/transport/local/HandshakeAdmissionTest.kt
+index 4bcfb160b3546e01f3524f57c90ed72c9c056ea2..b3c00ef068be6e2cef580fe121b2c747d1ee692d 100644
+--- a/ghost/android/transport-local/src/test/kotlin/org/ghost/transport/local/HandshakeAdmissionTest.kt
++++ b/ghost/android/transport-local/src/test/kotlin/org/ghost/transport/local/HandshakeAdmissionTest.kt
+@@ -43,7 +43,9 @@ class HandshakeAdmissionTest {
+         clock = 59_999L
+         assertNull(admission.tryAcquire(key))
+         clock = 1_000L
+-        assertEquals(59_000L, admission.retryAfterMillis(key))
++        // The monotonic watermark remains at 59,999 despite the backward sample.
++        assertEquals(1L, admission.retryAfterMillis(key))
++        assertNull(admission.tryAcquire(key))
+         clock = 60_000L
+         admission.tryAcquire(key)!!.close()
+     }
+diff --git a/ghost/android/transport-local/src/test/kotlin/org/ghost/transport/local/LocalEndpointTest.kt b/ghost/android/transport-local/src/test/kotlin/org/ghost/transport/local/LocalEndpointTest.kt
+index 43c9bf86faf94946f72cbca5ecc1578344650c09..1da4822719454d6f851b1a89a49c8853c92318e6 100644
+--- a/ghost/android/transport-local/src/test/kotlin/org/ghost/transport/local/LocalEndpointTest.kt
++++ b/ghost/android/transport-local/src/test/kotlin/org/ghost/transport/local/LocalEndpointTest.kt
+@@ -63,10 +63,13 @@ class LocalEndpointTest {
+     fun availableInterfaceScopeWorksByIndexAndName() {
+         val scopeInterface = NetworkInterface.getNetworkInterfaces()?.let { interfaces ->
+             Collections.list(interfaces).firstOrNull {
+-                it.index > 0 && it.name.matches(Regex("[A-Za-z0-9_.-]+"))
++                it.index > 0 && it.name.matches(Regex("[A-Za-z0-9_.-]+")) &&
++                    Collections.list(it.inetAddresses).any { address ->
++                        address is Inet6Address && address.isLinkLocalAddress
++                    }
+             }
+         }
+-        assumeTrue("No interface with a numeric index and parser-compatible name", scopeInterface != null)
++        assumeTrue("No named interface with a usable IPv6 link-local scope", scopeInterface != null)
+ 
+         val selected = scopeInterface!!
+         val byIndex = LocalEndpoint.parse("fe80::1234%${selected.index}", 45_000)
+diff --git a/ghost/android/transport-local/src/test/kotlin/org/ghost/transport/local/WifiAwareAdapterSourceTest.kt b/ghost/android/transport-local/src/test/kotlin/org/ghost/transport/local/WifiAwareAdapterSourceTest.kt
+index 491f4428801fea7c0a43da918344336274e4f59c..a5258702a831ab6feda25b920c3b9e6190565e0b 100644
+--- a/ghost/android/transport-local/src/test/kotlin/org/ghost/transport/local/WifiAwareAdapterSourceTest.kt
++++ b/ghost/android/transport-local/src/test/kotlin/org/ghost/transport/local/WifiAwareAdapterSourceTest.kt
+@@ -5,160 +5,42 @@ import org.junit.Assert.assertFalse
+ import org.junit.Assert.assertTrue
+ import org.junit.Test
+ 
+-/** Static source guard only; this is not an Android runtime or concurrency stress test. */
++/** Source guard for the Android callback wiring, complemented by a two-device test. */
+ class WifiAwareAdapterSourceTest {
+     private val source get() = File("src/main/kotlin/org/ghost/transport/local/WifiAwareAdapter.kt").readText()
+ 
+-    private fun dedupGuarded(text: String): Boolean {
+-        val capabilities = text.substringAfter("override fun onCapabilitiesChanged")
+-            .substringBefore("override fun onLinkPropertiesChanged")
+-        val properties = text.substringAfter("override fun onLinkPropertiesChanged")
+-            .substringBefore("override fun onLost")
+-        val emit = text.substringAfter("private fun maybeEmit(network: Network)")
+-            .substringBefore("override fun stop()")
+-        val markEmitted = emit.indexOf("links[network] = pending.copy(emitted = true)")
+-        val deliver = emit.indexOf("onLink(AwareLink(network, own, LocalEndpoint(pending.peer, pending.port)))")
+-        return text.contains("val emitted: Boolean = false") &&
+-            capabilities.contains("val previous = links[network]") &&
+-            capabilities.contains(
+-                "val samePeer = previous != null && previous.peer == address && previous.port == info.port",
+-            ) &&
+-            capabilities.contains("own = previous?.own") &&
+-            capabilities.contains("emitted = samePeer && previous?.emitted == true") &&
+-            properties.contains("links[network] = pending.copy(") &&
+-            properties.contains("own = own") &&
+-            properties.contains("emitted = pending.emitted && pending.own == own") &&
+-            emit.contains("if (pending.emitted) return") &&
+-            markEmitted >= 0 && deliver > markEmitted &&
+-            text.indexOf("onLink(AwareLink(") == text.lastIndexOf("onLink(AwareLink(")
++    private fun usesAwareRoles(text: String): Boolean {
++        val link = text.substringAfter("private fun requestLink").substringBefore("val callback")
++        return link.contains("if (!initiator) specifier.setPort(AWARE_TCP_PORT).setTransportProtocol(TCP_PROTOCOL)") &&
++            link.contains(".addTransportType(NetworkCapabilities.TRANSPORT_WIFI_AWARE)") &&
++            link.contains(".setPskPassphrase(passphrase)")
+     }
+ 
+-    private fun runningGuarded(text: String): Boolean {
+-        val attached = text.substringAfter("override fun onAttached")
+-            .substringBefore("override fun onAttachFailed")
+-        val publish = text.substringAfter("override fun onPublishStarted")
+-            .substringBefore("override fun onSubscribeStarted")
+-        val subscribe = text.substringAfter("override fun onSubscribeStarted")
+-            .substringBefore("override fun onServiceDiscovered")
+-        val discovered = text.substringAfter("override fun onServiceDiscovered")
+-            .substringBefore("private fun requestLink")
+-        val capabilities = text.substringAfter("override fun onCapabilitiesChanged")
+-            .substringBefore("override fun onLinkPropertiesChanged")
+-        val properties = text.substringAfter("override fun onLinkPropertiesChanged")
+-            .substringBefore("override fun onLost")
+-        val request = text.substringAfter("private fun requestLink")
+-            .substringBefore("private fun maybeEmit")
+-        val emit = text.substringAfter("private fun maybeEmit(network: Network)")
+-            .substringBefore("override fun stop()")
+-        return attached.contains("synchronized(lock)") &&
+-            attached.contains("if (!running) false else") &&
+-            attached.contains("session.set(attached)") &&
+-            attached.contains("if (!accepted) { attached.close(); return }") &&
+-            publish.contains("synchronized(lock)") &&
+-            publish.contains("if (!running) false else") &&
+-            publish.contains("discoveries += publishDiscoverySession") &&
+-            publish.contains("if (!accepted) publishDiscoverySession.close()") &&
+-            subscribe.contains("synchronized(lock)") &&
+-            subscribe.contains("if (!running) false else") &&
+-            subscribe.contains("discoveries += subscribeDiscoverySession") &&
+-            subscribe.contains("if (!accepted) subscribeDiscoverySession.close()") &&
+-            discovered.contains("synchronized(lock)") &&
+-            discovered.contains("running && peers.size < 4 && peers.add(peerHandle)") &&
+-            capabilities.contains("synchronized(lock)") && capabilities.contains("if (!running) return") &&
+-            properties.contains("synchronized(lock)") && properties.contains("if (!running) return") &&
+-            request.contains("connectivity.requestNetwork(request, callback, handler)") &&
+-            request.contains("requests += callback") &&
+-            request.contains("if (!accepted) runCatching { connectivity.unregisterNetworkCallback(callback) }") &&
+-            emit.contains("synchronized(lock)") && emit.contains("if (!running) return")
+-    }
+-
+-    private fun cleanupGuarded(text: String): Boolean {
++    private fun isLifecycleGuarded(text: String): Boolean {
++        val link = text.substringAfter("private fun requestLink").substringBefore("private inline fun attempt")
++        val emit = link.substringAfter("private fun emitIfReady").substringBefore("override fun onLost")
+         val stop = text.substringAfter("override fun stop()").substringBefore("companion object")
+-        val disable = stop.indexOf("running = false")
+-        val snapshots = stop.indexOf("val snapshots = Triple(requests.toList(), discoveries.toList(), session.getAndSet(null))")
+-        val clearRequests = stop.indexOf("requests.clear()")
+-        val unregister = stop.indexOf("requestSnapshot.forEach { runCatching { connectivity.unregisterNetworkCallback(it) } }")
+-        val closeDiscoveries = stop.indexOf("discoverySnapshot.forEach { runCatching { it.close() } }")
+-        val lost = text.substringAfter("override fun onLost(network: Network)")
+-            .substringBefore("        try {\n            connectivity.requestNetwork")
+-        val lostLock = lost.indexOf("val notify = synchronized(lock) {")
+-        val knownCandidate = lost.indexOf("val knownCandidate = links.remove(network) != null")
+-        val runningAndKnown = lost.indexOf("running && knownCandidate")
+-        val deliverLost = lost.indexOf("if (notify) onLost()")
+-        val lostLockClose = if (deliverLost >= 0) lost.lastIndexOf('}', deliverLost) else -1
+-        val lostOutsideLock = lostLock >= 0 && knownCandidate > lostLock &&
+-            runningAndKnown > knownCandidate && deliverLost > runningAndKnown &&
+-            lostLockClose > runningAndKnown && lostLockClose < deliverLost &&
+-            !lost.substring(lostLock, lostLockClose).contains("onLost()")
+-        return stop.contains("synchronized(lock)") &&
+-            disable >= 0 && snapshots > disable && clearRequests > snapshots &&
+-            stop.contains("discoveries.clear()") && stop.contains("peers.clear()") && stop.contains("links.clear()") &&
+-            unregister > clearRequests && closeDiscoveries > unregister &&
+-            stop.contains("attached?.close()") && stop.contains("thread.quitSafely()") && lostOutsideLock
+-    }
+-
+-    @Test
+-    fun sourceGuardsSingleEmissionRunningChecksAndStopCleanup() {
+-        assertTrue(dedupGuarded(source))
+-        assertTrue(runningGuarded(source))
+-        assertTrue(cleanupGuarded(source))
+-    }
+-
+-    @Test
+-    fun guardRejectsDuplicateEmissionOrMissingCandidateChangeResets() {
+-        val current = source
+-        assertFalse(dedupGuarded(current.replace("if (pending.emitted) return", "")))
+-        assertFalse(dedupGuarded(current.replace("links[network] = pending.copy(emitted = true)", "links[network] = pending")))
+-        assertFalse(dedupGuarded(current.replace(
+-            "emitted = samePeer && previous?.emitted == true",
+-            "emitted = false",
+-        )))
+-        assertFalse(dedupGuarded(current.replace(
+-            "emitted = samePeer && previous?.emitted == true",
+-            "emitted = previous?.emitted == true",
+-        )))
+-        assertFalse(dedupGuarded(current.replace(
+-            "emitted = pending.emitted && pending.own == own",
+-            "emitted = pending.emitted",
+-        )))
+-        assertFalse(dedupGuarded(current.replace("own = previous?.own", "own = null")))
++        return emit.contains("if (!running || emitted) return") &&
++            emit.indexOf("emitted = true") in 0 until emit.indexOf("onLink(AwareLink") &&
++            link.contains("if (!running || request != null) return false") &&
++            link.contains("override fun onUnavailable() = fail()") &&
++            stop.indexOf("running = false") in 0 until stop.indexOf("connectivity.unregisterNetworkCallback") &&
++            stop.contains("session?.let { runCatching { it.close() } }") &&
++            stop.contains("aware?.let { runCatching { it.close() } }") &&
++            stop.contains("thread.quitSafely()")
+     }
+ 
+     @Test
+-    fun guardRejectsMissingRunningChecksOrLateRequestCleanup() {
+-        val current = source
+-        assertFalse(runningGuarded(current.replace(
+-            "running && peers.size < 4 && peers.add(peerHandle)",
+-            "peers.size < 4 && peers.add(peerHandle)",
+-        )))
+-        assertFalse(runningGuarded(current.replace(
+-            "if (!running) return\n            val pending = links[network] ?: return",
+-            "val pending = links[network] ?: return",
+-        )))
+-        assertFalse(runningGuarded(current.replace(
+-            "if (!accepted) publishDiscoverySession.close()",
+-            "",
+-        )))
+-        assertFalse(runningGuarded(current.replace(
+-            "if (!accepted) runCatching { connectivity.unregisterNetworkCallback(callback) }",
+-            "",
+-        )))
++    fun onlyPublisherAdvertisesTheTcpEndpointOverWifiAware() {
++        assertTrue(usesAwareRoles(source))
++        assertFalse(usesAwareRoles(source.replace("if (!initiator) specifier.setPort", "specifier.setPort")))
++        assertFalse(usesAwareRoles(source.replace("TRANSPORT_WIFI_AWARE", "TRANSPORT_WIFI")))
+     }
+ 
+     @Test
+-    fun guardRejectsIncompleteCleanupLateDisableOrInvalidLossDelivery() {
+-        val current = source
+-        assertFalse(cleanupGuarded(current.replace("links.clear()", "")))
+-        assertFalse(cleanupGuarded(current.replace("peers.clear()", "")))
+-        assertFalse(cleanupGuarded(current.replace("running = false\n            val snapshots", "val snapshots")))
+-        assertFalse(cleanupGuarded(current.replace(
+-            "requestSnapshot.forEach { runCatching { connectivity.unregisterNetworkCallback(it) } }",
+-            "",
+-        )))
+-        assertFalse(cleanupGuarded(current.replace("running && knownCandidate", "running")))
+-        assertFalse(cleanupGuarded(current.replace(
+-            "running && knownCandidate\n            }\n            if (notify) onLost()",
+-            "running && knownCandidate\n                .also { notify -> if (notify) onLost() }\n            }",
+-        )))
++    fun emitsOnceAndClosesResourcesWhenStopped() {
++        assertTrue(isLifecycleGuarded(source))
++        assertFalse(isLifecycleGuarded(source.replace("if (!running || emitted) return", "if (!running) return")))
++        assertFalse(isLifecycleGuarded(source.replace("connectivity.unregisterNetworkCallback(it)", "Unit")))
+     }
+ }
