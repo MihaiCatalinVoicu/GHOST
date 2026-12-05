@@ -1,0 +1,232 @@
+diff --git a/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/DmActor.kt b/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/DmActor.kt
+--- a/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/DmActor.kt
++++ b/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/DmActor.kt
+@@ -553,7 +553,9 @@
+         replayReleasedHolds()
+         if (timeTriggered) {
+             ownerMaintenance()
+-            introActivation?.resume(DmTime.day(clock.nowEpochSeconds()).toInt(), clock.nowEpochSeconds())
++            val now = clock.nowEpochSeconds()
++            val today = DmTime.day(now).toInt()
++            introActivation?.resume(today, now)
+             contactKeeper.run(reputRefused = sessionStart)
+             // The pair-key ratchet is no longer here: §21.3 point 5 puts it inside SWEEP, in the
+             // same transaction as the erasure it must precede (mutant MC-21), and SWEEP is the
+@@ -574,6 +576,10 @@
+             media?.runGc()
+         }
+         consumeInbox(deadlineMonotonicMillis)
++        if (timeTriggered) {
++            val now = clock.nowEpochSeconds()
++            introRelay?.queueConfirmed(DmTime.day(now).toInt(), now)
++        }
+         // D16: the channel engine's pass, with this pass's trigger (its time-triggered steps run on a time-triggered pass
+         // only, as the DM's do), after the DM steps: it needs the same content key, which the check above proved open.
+         channels?.runPass(timeTriggered, deadlineMonotonicMillis, sessionStart)
+diff --git a/ghost/android/messaging/src/test/kotlin/org/ghost/messaging/DmWorld.kt b/ghost/android/messaging/src/test/kotlin/org/ghost/messaging/DmWorld.kt
+--- a/ghost/android/messaging/src/test/kotlin/org/ghost/messaging/DmWorld.kt
++++ b/ghost/android/messaging/src/test/kotlin/org/ghost/messaging/DmWorld.kt
+@@ -16,6 +16,7 @@
+ import org.ghost.messaging.engine.ExpiryTimer
+ import org.ghost.messaging.engine.HeldReplay
+ import org.ghost.messaging.engine.IntroSteps
++import org.ghost.messaging.engine.IntroRelaySteps
+ import org.ghost.messaging.engine.KeyDecision
+ import org.ghost.messaging.engine.MediaOrphanSteps
+ import org.ghost.messaging.engine.MessagingEngine
+@@ -751,6 +752,7 @@
+             clock = clock,
+         )
+         introSteps = IntroSteps(database, crypto, random, contexts, stores.inbox)
++        val introRelay = IntroRelaySteps(database, dmSync, crypto, contexts, relayResolver, introSteps)
+         engine = MessagingEngine(
+             database, steps, contactSteps, introSteps, sendStep, establishment, keyDecision, heldReplay,
+             scheduledSteps, displayStep, schedule, counters, clock, contexts, profileSteps, recognition,
+@@ -783,6 +785,7 @@
+             clock = clock,
+             contexts = contexts,
+             turns = turns,
++            introRelay = introRelay,
+         )
+         triggers.bind(actor)
+         // The world drives the pass directly, so the facade must not post to the actor's thread
+diff --git a/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/store/IntroOutgoingStore.kt b/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/store/IntroOutgoingStore.kt
+--- a/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/store/IntroOutgoingStore.kt
++++ b/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/store/IntroOutgoingStore.kt
+@@ -103,6 +103,28 @@
+         return out
+     }
+ 
++    /** Confirmed rows only: REQUESTED rows do not own a confirmation operation. */
++    fun confirmed(sql: SqlExecutor, limit: Int = Int.MAX_VALUE, offset: Int = 0): List<Row> {
++        require(limit > 0) { "limit must be positive" }
++        require(offset >= 0) { "offset must not be negative" }
++        val out = ArrayList<Row>()
++        sql.query(
++            "SELECT $columns FROM dm_intro_outgoing WHERE state = 'confirmed' " +
++                "ORDER BY request_id LIMIT ? OFFSET ?",
++            listOf(limit.toLong(), offset.toLong()),
++        ) { out += read(it) }
++        return out
++    }
++
++    /** Requested rows remain eligible for terminal-error ownership until local expiry cleanup. */
++    fun requested(sql: SqlExecutor): List<Row> {
++        val out = ArrayList<Row>()
++        sql.query(
++            "SELECT $columns FROM dm_intro_outgoing WHERE state = 'requested' ORDER BY request_id",
++        ) { out += read(it) }
++        return out
++    }
++
+     fun requestedCount(sql: SqlExecutor, today: Long): Int {
+         var count = 0
+         sql.query(
+diff --git a/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/IntroRelaySteps.kt b/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/IntroRelaySteps.kt
+--- a/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/IntroRelaySteps.kt
++++ b/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/IntroRelaySteps.kt
+@@ -99,15 +99,48 @@
+         }
+     }
+ 
++    /**
++     * Time-triggered recovery for confirmations committed by ACCEPT.  The confirmation bytes and
++     * operation id are derived from the durable row, so restart/replay cannot reseal or fork them.
++     * Existing operations (including terminal errors) are deliberately left alone; only a missing
++     * operation is eligible for this bounded local enqueue.
++     */
++    fun queueConfirmed(today: Int, now: Long, limit: Int = 16): Int {
++        require(limit > 0) { "limit must be positive" }
++        var queued = 0
++        var offset = 0
++        val pageSize = 16
++        while (true) {
++            val page = database.transaction { tx -> outgoing.confirmed(tx.sql, pageSize, offset) }
++            if (page.isEmpty()) break
++            for (row in page) {
++                if (queued >= limit) return queued
++                if (row.expiresDay <= today.toLong()) continue
++                val operation = operationId(row.requestId, ROLE_CONFIRM)
++                if (sync.outbox.progress(operation) != null) continue
++                if (sendConfirmation(row.requestId, today, now)) queued++
++            }
++            offset += page.size
++        }
++        return queued
++    }
++
+     /** Keeps every live introduction outcome away from the generic message-outcome releaser. */
+     fun owns(candidate: OutboundOutcome): Boolean = database.transaction { tx ->
+-        val outgoingMatch = outgoing.live(tx.sql, Long.MAX_VALUE).any { row ->
+-            (candidate.operationId == operationId(row.requestId, ROLE_REQUEST) ||
+-                candidate.operationId == operationId(row.requestId, ROLE_CONFIRM)) &&
++        val confirmedMatch = outgoing.confirmed(tx.sql).any { row ->
++            candidate.operationId == operationId(row.requestId, ROLE_CONFIRM) &&
+                 candidate.namespace == NamespaceId(row.originalNamespace)
+         }
+-        if (outgoingMatch) return@transaction true
+-        incoming.pending(tx.sql, -1).any { row ->
++        if (confirmedMatch) return@transaction true
++        // Generic DM handling may release successful intermediate receipts. A failure still
++        // belongs to its live introduction and must not be discarded as an unrelated message.
++        if (candidate.outcome != Outcome.FAILED && candidate.outcome != Outcome.INDETERMINATE) {
++            return@transaction false
++        }
++        outgoing.requested(tx.sql).any { row ->
++            candidate.operationId == operationId(row.requestId, ROLE_REQUEST) &&
++                candidate.namespace == NamespaceId(row.originalNamespace)
++        } || incoming.pending(tx.sql, -1).any { row ->
+             row.state == IntroRequestStore.State.ACCEPTING &&
+                 candidate.operationId == operationId(row.requestId, ROLE_ACCEPT) &&
+                 candidate.namespace == NamespaceId(row.requestNamespace)
+@@ -126,7 +159,7 @@
+         var completed = 0
+         for (candidate in candidates) {
+             val changed = database.transaction { tx ->
+-                val rows = outgoing.live(tx.sql, Long.MAX_VALUE)
++                val rows = outgoing.confirmed(tx.sql)
+                 val row = rows.firstOrNull {
+                     it.state == IntroOutgoingStore.State.CONFIRMED &&
+                         candidate.operationId == operationId(it.requestId, ROLE_CONFIRM)
+diff --git a/ghost/android/messaging/src/test/kotlin/org/ghost/messaging/IntroRelayStepsTest.kt b/ghost/android/messaging/src/test/kotlin/org/ghost/messaging/IntroRelayStepsTest.kt
+--- a/ghost/android/messaging/src/test/kotlin/org/ghost/messaging/IntroRelayStepsTest.kt
++++ b/ghost/android/messaging/src/test/kotlin/org/ghost/messaging/IntroRelayStepsTest.kt
+@@ -15,6 +15,7 @@
+ import org.ghost.sync.api.OperationId
+ import org.ghost.sync.api.Outcome
+ import org.ghost.sync.api.OutboundOutcome
++import org.ghost.sync.api.OutboxProgress
+ import org.ghost.sync.api.Outbox
+ import org.ghost.sync.api.RelayId
+ import org.ghost.sync.api.SyncTransaction
+@@ -113,6 +114,60 @@
+                 AddContactResultAlias.ADDED,
+                 world.alice.engine.completeIntroRequest(draft.requestId, confirmation, TODAY),
+             )
++        }
++    }
++
++    @Test
++    fun successfulIntermediateReceiptsCanBeReleasedButFailuresRemainOwned() {
++        requireNative()
++        DmWorld().use { world ->
++            world.alice.engine.onActivated()
++            world.bob.engine.onActivated()
++            val ticket = requireNotNull(world.alice.engine.issueIntroTicket(TODAY, 7))
++            val draft = requireNotNull(world.bob.engine.requestIntroContact(ticket.bytes, TODAY))
++            assertTrue(relay(world.bob).sendRequest(draft.requestId, TODAY, NOW))
++            world.alice.engine.receiveIntroRequest(ticket.bytes, draft.blob, TODAY)
++            val acceptance = requireNotNull(world.alice.engine.acceptIntroRequest(draft.requestId, TODAY))
++            assertTrue(relay(world.alice).sendAcceptance(draft.requestId, TODAY, NOW))
++            for ((device, bytes) in listOf(world.bob to draft.blob, world.alice to acceptance)) {
++                var operation: OperationId? = null
++                var namespace: NamespaceId? = null
++                device.sql.query(
++                    "SELECT operation_id, namespace_id FROM outbox_op WHERE ciphertext = ?",
++                    listOf(bytes),
++                ) {
++                    operation = OperationId(it.blob(0))
++                    namespace = NamespaceId(it.blob(1))
++                }
++                for (outcome in listOf(Outcome.SENT, Outcome.DEGRADED, Outcome.FAILED, Outcome.INDETERMINATE)) {
++                    val receipt = OutboundOutcome(requireNotNull(operation), requireNotNull(namespace),
++                        outcome, null, org.ghost.sync.api.TtlBucket.DAYS_7)
++                    assertEquals(outcome == Outcome.FAILED || outcome == Outcome.INDETERMINATE,
++                        relay(device).owns(receipt))
++                }
++            }
++        }
++    }
++
++    @Test
++    fun actorTimePassQueuesConfirmedAndRestartDoesNotDuplicate() {
++        requireNative()
++        DmWorld().use { world ->
++            world.alice.engine.onActivated(); world.bob.engine.onActivated()
++            val original = requireNotNull(world.alice.engine.issueIntroTicket(TODAY, 7))
++            val draft = requireNotNull(world.bob.engine.requestIntroContact(original.bytes, TODAY))
++            assertTrue(relay(world.bob).sendRequest(draft.requestId, TODAY, NOW))
++            world.alice.engine.receiveIntroRequest(original.bytes, draft.blob, TODAY)
++            val acceptance = requireNotNull(world.alice.engine.acceptIntroRequest(draft.requestId, TODAY))
++            assertTrue(relay(world.alice).sendAcceptance(draft.requestId, TODAY, NOW))
++            assertNotNull(world.bob.engine.acceptIntroResponse(draft.requestId, acceptance, TODAY))
++            val before = count(world.bob, "outbox_op")
++            world.bob.timeTriggeredPass()
++            assertEquals(before + 1, count(world.bob, "outbox_op"))
++            val bytes = requireNotNull(world.bob.engine.introConfirmationForRetry(draft.requestId))
++            world.bob.contexts.invalidate(); world.bob.timeTriggeredPass()
++            assertEquals(before + 1, count(world.bob, "outbox_op"))
++            assertArrayEquals(bytes, world.bob.engine.introConfirmationForRetry(draft.requestId))
+         }
+     }
+ 
+@@ -257,6 +312,9 @@
+         override fun outcomes(consumer: Consumer, limit: Int): List<OutboundOutcome> =
+             listOf(OutboundOutcome(operation(requestId), namespace, outcome, null, org.ghost.sync.api.TtlBucket.DAYS_7))
+ 
++        override fun progress(operationId: OperationId): OutboxProgress =
++            OutboxProgress(0, 0, 2, outcome)
++
+         override fun release(tx: SyncTransaction, operationId: OperationId): Boolean {
+             releases++
+             return true
