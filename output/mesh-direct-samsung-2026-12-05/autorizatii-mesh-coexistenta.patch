@@ -1,0 +1,965 @@
+diff --git a/ghost/android/app/src/gate/kotlin/org/ghost/app/gate/GateInstrumentation.kt b/ghost/android/app/src/gate/kotlin/org/ghost/app/gate/GateInstrumentation.kt
+--- a/ghost/android/app/src/gate/kotlin/org/ghost/app/gate/GateInstrumentation.kt
++++ b/ghost/android/app/src/gate/kotlin/org/ghost/app/gate/GateInstrumentation.kt
+@@ -1205,6 +1205,10 @@
+                 val done = java.util.concurrent.CountDownLatch(1)
+                 app.messagingWiring.onAlarm { done.countDown() }
+                 check(done.await(10, java.util.concurrent.TimeUnit.SECONDS)) { "DM actor did not finish its pass" }
++            }
++            "mesh-forward-grants" -> {
++                requireIsolatedMeshFixture(app)
++                MeshForwardProbe(app, messaging(app), out).observeGrants(contact())
+             }
+             "mesh-forward-enqueue", "mesh-forward-observe", "mesh-forward-session" -> {
+                 requireIsolatedMeshFixture(app)
+diff --git a/ghost/android/app/src/gate/kotlin/org/ghost/app/gate/MeshForwardProbe.kt b/ghost/android/app/src/gate/kotlin/org/ghost/app/gate/MeshForwardProbe.kt
+--- a/ghost/android/app/src/gate/kotlin/org/ghost/app/gate/MeshForwardProbe.kt
++++ b/ghost/android/app/src/gate/kotlin/org/ghost/app/gate/MeshForwardProbe.kt
+@@ -56,6 +56,15 @@
+         reportQueue(objectId)
+     }
+ 
++    fun observeGrants(contact: ContactId) {
++        checkOffline()
++        val contactId = contact.toByteArray()
++        val peer = checkNotNull(app.meshDevices.peer(contactId)) { "the radio peer needs a verified QR binding" }
++        val now = System.currentTimeMillis() / 1_000L
++        output.putString("grants", grantState(contactId, peer.deviceId, now))
++        output.putBoolean("rendezvous", app.meshDevices.rendezvous(contactId, now) != null)
++    }
++
+     fun session(role: String, neighbor: ContactId, author: ContactId, objectId: ByteArray, tag: String) {
+         require(role in setOf("origin", "custody", "forward", "recipient") && objectId.size == 16)
+         val text = text(tag)
+@@ -63,7 +72,9 @@
+         val neighborId = neighbor.toByteArray()
+         val peer = checkNotNull(app.meshDevices.peer(neighborId)) { "the radio peer needs a verified QR binding" }
+         val now = System.currentTimeMillis() / 1_000L
+-        val rendezvous = checkNotNull(app.meshDevices.rendezvous(neighborId, now)) { "current directional mesh grants required" }
++        val rendezvous = checkNotNull(app.meshDevices.rendezvous(neighborId, now)) {
++            "current directional mesh grants required: " + grantState(neighborId, peer.deviceId, now)
++        }
+         val local = app.localMesh
+         val policy = checkNotNull(local.policy())
+         check(policy.mode.name == "LOCAL_ONLY" && !policy.gateway) { "use only the local mesh transport" }
+@@ -117,6 +128,35 @@
+         }
+     }
+ 
++    private fun grantState(contactId: ByteArray, peerDevice: ByteArray, now: Long): String {
++        val own = app.meshDevices.own(contactId) ?: return "own device unavailable"
++        try {
++            val rows = mutableListOf<String>()
++            for ((direction, endpoints) in listOf(
++                "out" to (own.public.deviceId to peerDevice),
++                "in" to (peerDevice to own.public.deviceId),
++            )) {
++                sql.query("SELECT h.operation, h.last_epoch, count(g.grant_id), " +
++                    "sum(CASE WHEN g.revoked = 0 AND g.issued_at_seconds <= ?3 AND g.expiry_seconds >= ?3 " +
++                    "THEN 1 ELSE 0 END) FROM mesh_grant_operation_epoch h " +
++                    "JOIN verified_device issuer ON issuer.role_public = h.issuer_role AND issuer.device_id = ?1 " +
++                    "JOIN verified_device recipient ON recipient.role_public = h.recipient_role AND recipient.device_id = ?2 " +
++                    "LEFT JOIN mesh_grant g ON g.issuer_device = issuer.device_id AND g.recipient_device = recipient.device_id " +
++                    "AND g.operation = h.operation AND g.epoch = h.last_epoch GROUP BY h.operation, h.last_epoch",
++                    listOf(endpoints.first, endpoints.second, now)) {
++                    rows += "$direction:${it.string(0)}:${it.long(1)}:${it.long(2)}:${it.long(3)}"
++                }
++            }
++            var clockOk = false
++            sql.query("SELECT max_time_seen <= ? FROM mesh_policy WHERE singleton = 1", listOf(now)) {
++                clockOk = it.long(0) == 1L
++            }
++            return "clock=$clockOk ${rows.joinToString(",")}"
++        } finally {
++            own.clear()
++        }
++    }
++
+     private fun reportQueue(objectId: ByteArray, expectedOrigin: ByteArray? = null): Boolean {
+         var saved = false
+         sql.query(
+diff --git a/ghost/android/app/src/lab/kotlin/org/ghost/app/MeshDeviceBook.kt b/ghost/android/app/src/lab/kotlin/org/ghost/app/MeshDeviceBook.kt
+--- a/ghost/android/app/src/lab/kotlin/org/ghost/app/MeshDeviceBook.kt
++++ b/ghost/android/app/src/lab/kotlin/org/ghost/app/MeshDeviceBook.kt
+@@ -85,8 +85,8 @@
+                 MeshGrantData.Operation.COMMUNICATE, MeshGrantData.Operation.GATEWAY -> 0
+                 MeshGrantData.Operation.FORWARD -> 2
+             }
+-            val epoch = store.nextGrantEpoch(database() ?: return null, own.public.rolePublic, peer.rolePublic, now)
+-                ?: return null
++            val epoch = store.nextGrantEpoch(database() ?: return null, own.public.rolePublic, peer.rolePublic,
++                operation.recordOperation, now) ?: return null
+             val unsigned = MeshGrantData(id, epoch, own.public.rolePublic, peer.rolePublic,
+                 own.public.deviceId, peer.deviceId, operation, sortedScopes(scopes),
+                 now, now + 3_600, 16 * 1_048_576, 4_096, 1_048_576, hopLimit, nonce)
+@@ -175,12 +175,15 @@
+         scope: ByteArray, now: Long): MeshGrantData? =
+         forwardGrants(sql, issuer, recipient, now).firstOrNull { it.permits(scope) }
+ 
+-    private fun record(grant: MeshGrantData) = GrantRecord(grant.id, grant.epoch, grant.issuerDevice,
+-        grant.recipientDevice, when (grant.operation) {
++    private val MeshGrantData.Operation.recordOperation: GrantRecord.Operation
++        get() = when (this) {
+             MeshGrantData.Operation.COMMUNICATE -> GrantRecord.Operation.COMMUNICATE
+             MeshGrantData.Operation.FORWARD -> GrantRecord.Operation.FORWARD
+             MeshGrantData.Operation.GATEWAY -> GrantRecord.Operation.GATEWAY
+-        }, grant.encode(), grant.issuedAt, grant.expiry,
++        }
++
++    private fun record(grant: MeshGrantData) = GrantRecord(grant.id, grant.epoch, grant.issuerDevice,
++        grant.recipientDevice, grant.operation.recordOperation, grant.encode(), grant.issuedAt, grant.expiry,
+         grant.bytesTotal, grant.objectsTotal, grant.bytesPerSecond, grant.hopLimit)
+ 
+     private fun deviceRandom(): ByteArray {
+diff --git a/ghost/android/mesh-store/src/main/kotlin/org/ghost/mesh/store/MeshStore.kt b/ghost/android/mesh-store/src/main/kotlin/org/ghost/mesh/store/MeshStore.kt
+--- a/ghost/android/mesh-store/src/main/kotlin/org/ghost/mesh/store/MeshStore.kt
++++ b/ghost/android/mesh-store/src/main/kotlin/org/ghost/mesh/store/MeshStore.kt
+@@ -178,8 +178,8 @@
+         sql.query("SELECT g.encoded FROM mesh_grant g " +
+             "JOIN verified_device issuer ON issuer.device_id = g.issuer_device " +
+             "JOIN verified_device recipient ON recipient.device_id = g.recipient_device " +
+-            "JOIN mesh_grant_epoch h ON h.issuer_role = issuer.role_public " +
+-            "AND h.recipient_role = recipient.role_public AND h.last_epoch = g.epoch " +
++            "JOIN mesh_grant_operation_epoch h ON h.issuer_role = issuer.role_public " +
++            "AND h.recipient_role = recipient.role_public AND h.operation = g.operation AND h.last_epoch = g.epoch " +
+             "WHERE g.issuer_device = ?1 AND g.recipient_device = ?2 " +
+             "AND g.operation = 'communicate' AND g.revoked = 0 AND g.issued_at_seconds <= ?3 AND g.expiry_seconds >= ?3 " +
+             "LIMIT 2", listOf(issuer, recipient, now)) { matches += it.blob(0) }
+@@ -230,6 +230,21 @@
+         }
+     }
+ 
++    private fun writeGrantOperationEpoch(sql: SqlExecutor, issuerRole: ByteArray, recipientRole: ByteArray,
++        operation: GrantRecord.Operation, next: Long) {
++        val keys = listOf(issuerRole, recipientRole, operation.wire)
++        val previous = sql.queryLong("SELECT last_epoch FROM mesh_grant_operation_epoch WHERE issuer_role = ?1 " +
++            "AND recipient_role = ?2 AND operation = ?3", keys)
++        if (previous == null) {
++            check(sql.execUpdate("INSERT INTO mesh_grant_operation_epoch(issuer_role, recipient_role, operation, last_epoch) " +
++                "VALUES (?1, ?2, ?3, ?4)", keys + next) == 1)
++        } else {
++            check(next > previous)
++            check(sql.execUpdate("UPDATE mesh_grant_operation_epoch SET last_epoch = ?4 WHERE issuer_role = ?1 " +
++                "AND recipient_role = ?2 AND operation = ?3 AND last_epoch = ?5", keys + listOf(next, previous)) == 1)
++        }
++    }
++
+     private fun advanceMaxTime(sql: SqlExecutor, now: Long): Boolean {
+         require(now >= 0)
+         val current = sql.queryLong("SELECT max_time_seen FROM mesh_policy WHERE singleton = 1")
+@@ -240,14 +255,16 @@
+         return true
+     }
+ 
+-    /** Allocates a directional epoch without rotating the device role key; gaps after failure are safe. */
+-    fun nextGrantEpoch(sql: SqlExecutor, issuerRole: ByteArray, recipientRole: ByteArray, now: Long): Long? = grantStateWrite {
++    /** A failed reservation leaves that operation closed without replacing a different operation. */
++    fun nextGrantEpoch(sql: SqlExecutor, issuerRole: ByteArray, recipientRole: ByteArray,
++        operation: GrantRecord.Operation, now: Long): Long? = grantStateWrite {
+         require(issuerRole.size == 32 && recipientRole.size == 32 && now >= 0)
+         sql.transaction {
+             val previous = grantEpoch(sql, issuerRole, recipientRole)
+             if (previous == Long.MAX_VALUE || !advanceMaxTime(sql, now)) return@transaction null
+             val next = previous + 1
+             writeGrantEpoch(sql, issuerRole, recipientRole, previous, next)
++            writeGrantOperationEpoch(sql, issuerRole, recipientRole, operation, next)
+             next
+         }
+     }
+@@ -295,6 +312,7 @@
+         verifyPeer()
+         putGrant(sql, grant)
+         writeGrantEpoch(sql, issuerRole, recipientRole, previous, grant.epoch)
++        writeGrantOperationEpoch(sql, issuerRole, recipientRole, grant.operation, grant.epoch)
+         return true
+     }
+ 
+@@ -308,8 +326,8 @@
+         sql.query("SELECT g.encoded FROM mesh_grant g " +
+             "JOIN verified_device issuer ON issuer.device_id = g.issuer_device " +
+             "JOIN verified_device recipient ON recipient.device_id = g.recipient_device " +
+-            "JOIN mesh_grant_epoch h ON h.issuer_role = issuer.role_public " +
+-            "AND h.recipient_role = recipient.role_public AND h.last_epoch = g.epoch " +
++            "JOIN mesh_grant_operation_epoch h ON h.issuer_role = issuer.role_public " +
++            "AND h.recipient_role = recipient.role_public AND h.operation = g.operation AND h.last_epoch = g.epoch " +
+             "WHERE g.issuer_device = ?1 AND g.recipient_device = ?2 " +
+             "AND g.operation = 'forward' AND g.revoked = 0 AND g.issued_at_seconds <= ?3 AND g.expiry_seconds >= ?3 " +
+             "LIMIT 2", listOf(issuer, recipient, now)) { out += it.blob(0) }
+@@ -402,7 +420,7 @@
+     fun revocationCertificate(sql: SqlExecutor, grantId: ByteArray): ByteArray? =
+         sql.queryBlob("SELECT encoded FROM mesh_grant_revocation WHERE grant_id = ?", listOf(grantId))
+ 
+-    /** Remote rule: only the grant at the receiver's current high-water can be revoked. */
++    /** Remote rule: only the exact grant current for its operation can be revoked. */
+     fun applyGrantRevocation(sql: SqlExecutor, record: GrantRevocationRecord,
+         now: Long): GrantRevocationOutcome = applyGrantRevocationInternal(sql, record, now, true)
+ 
+@@ -431,8 +449,14 @@
+             if (grant.epoch != record.revokedEpoch || !MessageDigest.isEqual(grant.encoded, record.grantEncoded)) {
+                 return@transaction GrantRevocationOutcome.REFUSED
+             }
+-            if (requireCurrentHighWater &&
+-                grantEpoch(sql, record.issuerRole, record.recipientRole) != record.revokedEpoch
++            if (requireCurrentHighWater && sql.queryLong(
++                    "SELECT 1 FROM mesh_grant_operation_epoch h " +
++                        "JOIN verified_device issuer ON issuer.role_public = h.issuer_role AND issuer.device_id = ?1 " +
++                        "JOIN verified_device recipient ON recipient.role_public = h.recipient_role AND recipient.device_id = ?2 " +
++                        "WHERE h.issuer_role = ?3 AND h.recipient_role = ?4 AND h.operation = ?5 AND h.last_epoch = ?6",
++                    listOf(grant.issuerDevice, grant.recipientDevice, record.issuerRole, record.recipientRole,
++                        grant.operation.wire, record.revokedEpoch),
++                ) != 1L
+             ) return@transaction GrantRevocationOutcome.REFUSED
+             sql.execUpdate("UPDATE mesh_grant SET revoked = 1 WHERE grant_id = ?", listOf(record.grantId))
+             check(sql.queryLong("SELECT revoked FROM mesh_grant WHERE grant_id = ?", listOf(record.grantId)) == 1L)
+diff --git a/ghost/android/mesh-store/src/test/kotlin/org/ghost/mesh/store/MeshStoreTest.kt b/ghost/android/mesh-store/src/test/kotlin/org/ghost/mesh/store/MeshStoreTest.kt
+--- a/ghost/android/mesh-store/src/test/kotlin/org/ghost/mesh/store/MeshStoreTest.kt
++++ b/ghost/android/mesh-store/src/test/kotlin/org/ghost/mesh/store/MeshStoreTest.kt
+@@ -2,6 +2,7 @@
+ 
+ import org.ghost.storage.JdbcSqlExecutor
+ import org.ghost.storage.MigrationRunner
++import org.ghost.storage.Schema
+ import org.ghost.storage.queryBlob
+ import org.ghost.storage.queryLong
+ import org.ghost.storage.queryString
+@@ -18,18 +19,20 @@
+     private val inner = ByteArray(16) { 5 }
+     private val outer = ByteArray(16) { 6 }
+ 
+-    private fun world(): JdbcSqlExecutor = JdbcSqlExecutor().also { db ->
+-        MigrationRunner(db).migrate()
++    private fun world(version: Int = Schema.CURRENT_VERSION): JdbcSqlExecutor = JdbcSqlExecutor().also { db ->
++        MigrationRunner(db, Schema.migrations.filter { it.version <= version }).migrate()
+         db.exec("INSERT INTO dm_contact(contact_id, identity_pk, card_env, card_index, pinned_identity, trust_state, source, establishment, verified_fp) " +
+             "VALUES (?1, ?2, ?3, 0, ?2, 'verified', 'qr_in_person', 'ready', ?2)",
+             listOf(contact, ByteArray(32) { 7 }, ByteArray(159) { 8 }))
+     }
+ 
+     private fun device(id: ByteArray, epoch: Long = 1) = VerifiedDevice(contact, id, ByteArray(32) { 7 },
+-        ByteArray(32) { 10 }, epoch, ByteArray(32) { 11 })
+-
+-    private fun grant() = GrantRecord(grantId, 1, own, peer, GrantRecord.Operation.FORWARD,
+-        ByteArray(300) { 12 }, 100, 1_000, 1_000_000, 3, 70_000, 2)
++        id.copyOf(), epoch, ByteArray(32) { 11 })
++
++    private fun grant(id: ByteArray = grantId, epoch: Long = 1,
++        operation: GrantRecord.Operation = GrantRecord.Operation.FORWARD, expiry: Long = 1_000) =
++        GrantRecord(id, epoch, own, peer, operation, ByteArray(300) { 12 }, 100, expiry, 1_000_000, 3, 70_000,
++            if (operation == GrantRecord.Operation.FORWARD) 2 else 0)
+ 
+     private fun objectValue() = QueuedObject(inner, outer, grantId, ByteArray(32) { 20 },
+         ByteArray(65_536) { 13 }, 900, 1, ByteArray(64) { 14 }, ByteArray(64) { 15 })
+@@ -455,7 +458,7 @@
+             val current = GrantRecord(grantId, 7, own, peer, GrantRecord.Operation.FORWARD,
+                 ByteArray(300) { 12 }, 100, 1_000, 1_000_000, 3, 70_000, 2)
+             assertTrue(store.acceptGrant(db, current, own, peer, 100))
+-            assertEquals(8L, store.nextGrantEpoch(db, own, peer, 101))
++            assertEquals(8L, store.nextGrantEpoch(db, own, peer, GrantRecord.Operation.FORWARD, 101))
+             val record = GrantRevocationRecord(grantId, own, peer, 7, ByteArray(32) { 16 },
+                 current.encoded, ByteArray(600) { 17 })
+             assertEquals(GrantRevocationOutcome.APPLIED, store.applyLocalGrantRevocation(db, record, 101))
+@@ -522,15 +525,16 @@
+             assertTrue(store.acceptGrant(db, incoming(72, 2), own, peer, 100))
+             assertEquals(2L, store.grantEpoch(db, own, peer))
+             // Restart through a fresh store: the next epoch comes from durable state, not device epoch.
+-            assertEquals(3L, MeshStore().nextGrantEpoch(db, own, peer, 101))
+-            assertEquals(1L, store.nextGrantEpoch(db, peer, own, 101))
++            assertEquals(3L, MeshStore().nextGrantEpoch(db, own, peer, GrantRecord.Operation.FORWARD, 101))
++            assertEquals(1L, store.nextGrantEpoch(db, peer, own, GrantRecord.Operation.FORWARD, 101))
+             assertTrue(store.noteGrantUse(db, 101))
+             assertFalse(store.noteGrantUse(db, 100))
+             assertFalse(store.acceptGrant(db, incoming(73, 3), own, peer, 100))
+-            assertTrue(store.acceptGrant(db, incoming(73, 3), own, peer, 102))
+-            assertFalse(store.acceptGrant(db, incoming(74, 4), own, peer, 1_001))
+-            assertFalse(store.acceptGrant(db, incoming(74, 4), own, peer, 500))
+-            assertEquals(3L, db.queryLong("SELECT last_epoch FROM mesh_grant_epoch WHERE issuer_role = ? AND recipient_role = ?",
++            assertFalse(store.acceptGrant(db, incoming(73, 3), own, peer, 102))
++            assertTrue(store.acceptGrant(db, incoming(73, 4), own, peer, 102))
++            assertFalse(store.acceptGrant(db, incoming(74, 5), own, peer, 1_001))
++            assertFalse(store.acceptGrant(db, incoming(74, 5), own, peer, 500))
++            assertEquals(4L, db.queryLong("SELECT last_epoch FROM mesh_grant_epoch WHERE issuer_role = ? AND recipient_role = ?",
+                 listOf(own, peer)))
+         }
+     }
+@@ -576,11 +580,75 @@
+             store.putGrant(db, incoming(96, 8, GrantRecord.Operation.FORWARD, 97))
+             assertTrue(store.forwardGrantsBetween(db, own, peer, 110).isEmpty())
+ 
+-            assertEquals(9L, store.nextGrantEpoch(db, own, peer, 120))
++            assertEquals(9L, store.nextGrantEpoch(db, own, peer, GrantRecord.Operation.COMMUNICATE, 120))
+             val ninth = incoming(98, 9, GrantRecord.Operation.COMMUNICATE, 99)
+             store.putGrant(db, ninth)
+             assertTrue(store.grantBetween(db, own, peer, 120)?.contentEquals(ninth.encoded) == true)
+             assertTrue(MeshStore().grantBetween(db, own, peer, 120)?.contentEquals(ninth.encoded) == true)
++        }
++    }
++
++    @Test
++    fun communicateAndForwardCoexistAndRevokeIndependently() {
++        world().use { db ->
++            val store = MeshStore()
++            store.verifyDevice(db, device(own))
++            store.verifyDevice(db, device(peer), own)
++            val communicate = grant(id = ByteArray(16) { 61 }, operation = GrantRecord.Operation.COMMUNICATE)
++            val forward = grant(epoch = 2)
++            assertTrue(store.acceptGrant(db, communicate, own, peer, 100))
++            assertTrue(store.acceptGrant(db, forward, own, peer, 100))
++            assertFalse(store.acceptGrant(db, grant(id = ByteArray(16) { 62 }, operation = communicate.operation),
++                own, peer, 100))
++
++            val restarted = MeshStore()
++            assertTrue(restarted.grantBetween(db, own, peer, 100)?.contentEquals(communicate.encoded) == true)
++            assertTrue(restarted.forwardGrantsBetween(db, own, peer, 100).single().contentEquals(forward.encoded))
++            val nextCommunicate = grant(id = ByteArray(16) { 63 }, epoch = 3, operation = communicate.operation)
++            assertEquals(3L, restarted.nextGrantEpoch(db, own, peer, GrantRecord.Operation.COMMUNICATE, 101))
++            assertEquals(null, restarted.grantBetween(db, own, peer, 101))
++            assertEquals(1, restarted.forwardGrantsBetween(db, own, peer, 101).size)
++            restarted.putGrant(db, nextCommunicate)
++            val forwardRevocation = GrantRevocationRecord(forward.id, own, peer, forward.epoch,
++                ByteArray(32) { 64 }, forward.encoded, ByteArray(600) { 65 })
++            val wrongIssuer = GrantRevocationRecord(forward.id, peer, peer, forward.epoch,
++                ByteArray(32) { 64 }, forward.encoded, ByteArray(600) { 65 })
++            assertEquals(GrantRevocationOutcome.REFUSED, restarted.applyGrantRevocation(db, wrongIssuer, 102))
++            assertEquals(GrantRevocationOutcome.APPLIED, restarted.applyGrantRevocation(db, forwardRevocation, 102))
++            assertTrue(restarted.forwardGrantsBetween(db, own, peer, 102).isEmpty())
++            assertTrue(restarted.grantBetween(db, own, peer, 102)?.contentEquals(nextCommunicate.encoded) == true)
++        }
++    }
++
++    @Test
++    fun v33MigrationKeepsOnlyPreviouslyCurrentOperations() {
++        for (case in listOf("live", "revoked", "expired", "duplicate", "reserved")) {
++            world(32).use { db ->
++                val store = MeshStore()
++                store.verifyDevice(db, device(own))
++                store.verifyDevice(db, device(peer), own)
++                val oldCommunicate = grant(id = ByteArray(16) { 61 }, operation = GrantRecord.Operation.COMMUNICATE)
++                val currentForward = grant(epoch = 2, expiry = if (case == "expired") 101 else 1_000)
++                store.putGrant(db, oldCommunicate)
++                store.putGrant(db, currentForward)
++                if (case == "revoked") db.exec("UPDATE mesh_grant SET revoked = 1 WHERE grant_id = ?",
++                    listOf(currentForward.id))
++                if (case == "duplicate") store.putGrant(db, grant(id = ByteArray(16) { 62 }, epoch = 2))
++                val globalEpoch = if (case == "reserved") 3L else 2L
++                db.exec("INSERT INTO mesh_grant_epoch(issuer_role, recipient_role, last_epoch) VALUES (?, ?, ?)",
++                    listOf(own, peer, globalEpoch))
++
++                assertEquals(listOf(33), MigrationRunner(db).migrate())
++                assertEquals(case, globalEpoch, store.grantEpoch(db, own, peer))
++                assertEquals(case, null, store.grantBetween(db, own, peer, 102))
++                assertEquals(case, if (case == "live") 1 else 0,
++                    store.forwardGrantsBetween(db, own, peer, 102).size)
++                assertEquals(case, if (case == "reserved") null else 2L,
++                    db.queryLong("SELECT last_epoch FROM mesh_grant_operation_epoch"))
++                if (case != "reserved") assertThrows {
++                    db.exec("UPDATE mesh_grant_operation_epoch SET last_epoch = 1")
++                }
++            }
+         }
+     }
+ 
+diff --git a/ghost/android/storage/src/main/kotlin/org/ghost/storage/MeshSchema.kt b/ghost/android/storage/src/main/kotlin/org/ghost/storage/MeshSchema.kt
+--- a/ghost/android/storage/src/main/kotlin/org/ghost/storage/MeshSchema.kt
++++ b/ghost/android/storage/src/main/kotlin/org/ghost/storage/MeshSchema.kt
+@@ -5,7 +5,7 @@
+     val tables = setOf(
+         "verified_device", "mesh_grant", "mesh_queue", "mesh_transfer", "mesh_receipt", "mesh_policy",
+         "voice_descriptor", "mesh_delivery_attempt", "mesh_delivery_counter", "mesh_grant_epoch",
+-        "mesh_grant_revocation", "mesh_copy_slot",
++        "mesh_grant_revocation", "mesh_copy_slot", "mesh_grant_operation_epoch",
+     )
+ 
+     /** Declarations consumed by the whole-database time/residue audits, not decorative metadata. */
+@@ -16,14 +16,14 @@
+         "voice_descriptor.expire_at_seconds", "mesh_policy.max_time_seen",
+     )
+     val epochColumns = setOf("mesh_grant.epoch", "verified_device.device_epoch", "mesh_policy.own_device_epoch",
+-        "mesh_grant_epoch.last_epoch", "mesh_grant_revocation.revoked_epoch")
++        "mesh_grant_epoch.last_epoch", "mesh_grant_operation_epoch.last_epoch", "mesh_grant_revocation.revoked_epoch")
+     val notTimes = mapOf("voice_descriptor.duration_ms" to "Opus duration in milliseconds, not a timestamp")
+ 
+     val rules = setOf(
+         "mesh_queue_global_budget", "mesh_queue_grant_budget", "mesh_grant_revocation",
+         "verified_device_epoch", "mesh_policy_rollback", "mesh_delivery_counter_terminal",
+         "mesh_grant_epoch_monotone", "mesh_policy_max_time", "mesh_grant_revocation_immutable",
+-        "mesh_copy_slot_immutable",
++        "mesh_copy_slot_immutable", "mesh_grant_operation_epoch_monotone",
+     )
+     val guards = tables.map { "${it}_no_replace" }.toSet()
+     val indexes = setOf("idx_mesh_queue_due", "idx_mesh_grant_devices", "idx_mesh_copy_slot_expiry")
+@@ -231,6 +231,32 @@
+                 BEGIN SELECT RAISE(ABORT, 'grant revocation certificate is immutable'); END""",
+     )
+ 
++    /** Keep the global admission epoch and track the current epoch of each operation separately. */
++    fun grantOperationEpochMigration(): List<String> = listOf(
++        """CREATE TABLE mesh_grant_operation_epoch (
++                  issuer_role BLOB NOT NULL CHECK (length(issuer_role) = 32),
++                  recipient_role BLOB NOT NULL CHECK (length(recipient_role) = 32),
++                  operation TEXT NOT NULL CHECK (operation IN ('communicate', 'forward', 'gateway')),
++                  last_epoch INTEGER NOT NULL CHECK (typeof(last_epoch) = 'integer' AND last_epoch >= 0),
++                  PRIMARY KEY (issuer_role, recipient_role, operation),
++                  FOREIGN KEY (issuer_role, recipient_role) REFERENCES mesh_grant_epoch(issuer_role, recipient_role)
++                    ON DELETE CASCADE
++                ) WITHOUT ROWID""",
++        // Previously superseded grants stay inactive after an upgrade.
++        """INSERT INTO mesh_grant_operation_epoch(issuer_role, recipient_role, operation, last_epoch)
++                SELECT DISTINCT h.issuer_role, h.recipient_role, g.operation, h.last_epoch
++                  FROM mesh_grant_epoch h
++                  JOIN verified_device issuer ON issuer.role_public = h.issuer_role
++                  JOIN verified_device recipient ON recipient.role_public = h.recipient_role
++                  JOIN mesh_grant g ON g.issuer_device = issuer.device_id
++                    AND g.recipient_device = recipient.device_id AND g.epoch = h.last_epoch""",
++        noReplace("mesh_grant_operation_epoch", "issuer_role = NEW.issuer_role AND " +
++            "recipient_role = NEW.recipient_role AND operation = NEW.operation"),
++        """CREATE TRIGGER mesh_grant_operation_epoch_monotone BEFORE UPDATE OF last_epoch ON mesh_grant_operation_epoch
++                WHEN NEW.last_epoch < OLD.last_epoch
++                BEGIN SELECT RAISE(ABORT, 'operation grant epoch cannot roll back'); END""",
++    )
++
+     /**
+      * D5: at most two stable outgoing-copy peers per inner, independently of retry and grant rotation.
+      * Legacy backfill uses only outgoing transfer rows that still join their queue object. In particular,
+diff --git a/ghost/android/storage/src/main/kotlin/org/ghost/storage/Schema.kt b/ghost/android/storage/src/main/kotlin/org/ghost/storage/Schema.kt
+--- a/ghost/android/storage/src/main/kotlin/org/ghost/storage/Schema.kt
++++ b/ghost/android/storage/src/main/kotlin/org/ghost/storage/Schema.kt
+@@ -349,7 +349,7 @@
+  * path of a timer change could be folded into the `dm_outbound_item` rebuild this way).
+  */
+ object Schema {
+-    const val CURRENT_VERSION = 32
++    const val CURRENT_VERSION = 33
+ 
+     class Migration(val version: Int, val statements: List<String>)
+ 
+@@ -1256,6 +1256,7 @@
+                 *MeshSchema.copySlotMigration().toTypedArray(),
+             ),
+         ),
++        Migration(version = 33, statements = MeshSchema.grantOperationEpochMigration()),
+     )
+ 
+     /** Forward candidate + old backup, or a direct restore of the backup after a partial/corrupt commit. */
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/AvatarSchemaMigrationTest.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/AvatarSchemaMigrationTest.kt
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/AvatarSchemaMigrationTest.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/AvatarSchemaMigrationTest.kt
+@@ -16,9 +16,9 @@
+                 "INSERT INTO profile_scope(kind, scope_id, name_env, avatar_object) VALUES (1, ?, ?, ?)",
+                 listOf(ByteArray(32), ByteArray(29) { 2 }, ByteArray(16) { 3 }),
+             )
+-            assertEquals(listOf(24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((24..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             MigrationRunner(db).verifyIntegrity()
+-            assertEquals(32, db.userVersion)
++            assertEquals(Schema.CURRENT_VERSION, db.userVersion)
+             assertEquals(1L, db.queryLong("SELECT count(*) FROM profile_scope"))
+             assertEquals(0L, db.queryLong("SELECT count(*) FROM profile_avatar"))
+             assertNull(db.queryLong("PRAGMA foreign_key_check"))
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/ChannelBookmarkRepositoryTest.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/ChannelBookmarkRepositoryTest.kt
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/ChannelBookmarkRepositoryTest.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/ChannelBookmarkRepositoryTest.kt
+@@ -55,8 +55,8 @@
+             val channel = ByteArray(32) { 7 }
+             channel(db, channel)
+             ChannelLocalStateRepository(db).setForumMode(channel, false)
+-            assertEquals(listOf(27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
+-            assertEquals(32, db.userVersion)
++            assertEquals((27..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
++            assertEquals(Schema.CURRENT_VERSION, db.userVersion)
+             assertEquals(false, ChannelLocalStateRepository(db).forumMode(channel))
+             assertEquals(0L, db.queryLong("SELECT count(*) FROM ch_bookmark"))
+             assertEquals(0L, db.queryLong("SELECT count(*) FROM ch_follow"))
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/ChannelFollowRepositoryTest.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/ChannelFollowRepositoryTest.kt
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/ChannelFollowRepositoryTest.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/ChannelFollowRepositoryTest.kt
+@@ -75,8 +75,8 @@
+             channel(db, channel)
+             post(db, channel, postId)
+             ChannelBookmarkRepository(db).set(channel, postId, true)
+-            assertEquals(listOf(28, 29, 30, 31, 32), MigrationRunner(db).migrate())
+-            assertEquals(32, db.userVersion)
++            assertEquals((28..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
++            assertEquals(Schema.CURRENT_VERSION, db.userVersion)
+             assertEquals(listOf(postId.toList()), ChannelBookmarkRepository(db).list(channel).map { it.toList() })
+             assertEquals(0L, db.queryLong("SELECT count(*) FROM ch_follow"))
+             assertEquals(null, db.queryLong("PRAGMA foreign_key_check"))
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/ChannelLocalStateRepositoryTest.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/ChannelLocalStateRepositoryTest.kt
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/ChannelLocalStateRepositoryTest.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/ChannelLocalStateRepositoryTest.kt
+@@ -41,8 +41,8 @@
+             MigrationRunner(db, Schema.migrations.filter { it.version <= 25 }).migrate()
+             val channel = ByteArray(32) { 7 }
+             channel(db, channel)
+-            assertEquals(listOf(26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
+-            assertEquals(32, db.userVersion)
++            assertEquals((26..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
++            assertEquals(Schema.CURRENT_VERSION, db.userVersion)
+             assertEquals(1L, db.queryLong("SELECT count(*) FROM ch_channel"))
+             assertNull(ChannelLocalStateRepository(db).forumMode(channel))
+             assertNull(db.queryLong("PRAGMA foreign_key_check"))
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/IntroSchemaMigrationTest.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/IntroSchemaMigrationTest.kt
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/IntroSchemaMigrationTest.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/IntroSchemaMigrationTest.kt
+@@ -22,9 +22,9 @@
+                 listOf(ByteArray(16) { 6 }, ByteArray(32) { 7 }, ByteArray(32) { 8 }, ByteArray(32) { 9 }),
+             )
+ 
+-            assertEquals(listOf(15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((15..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             MigrationRunner(db).verifyIntegrity()
+-            assertEquals(32, db.userVersion)
++            assertEquals(Schema.CURRENT_VERSION, db.userVersion)
+             assertEquals(0L, db.queryLong("SELECT count(*) FROM profile_scope"))
+             var pending = 0
+             db.query(
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration10Test.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration10Test.kt
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration10Test.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration10Test.kt
+@@ -44,7 +44,7 @@
+     fun anUpgradeTakesMigration10() {
+         JdbcSqlExecutor().use { db ->
+             MigrationRunner(db, upToV9).migrate()
+-            assertEquals(listOf(10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((10..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             assertEquals(1L, db.queryLong("SELECT count(*) FROM ui_settings"))
+         }
+     }
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration31Test.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration31Test.kt
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration31Test.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration31Test.kt
+@@ -10,7 +10,7 @@
+     fun freshInstallHasSeparatedJourneyDefaults() {
+         JdbcSqlExecutor().use { db ->
+             MigrationRunner(db).migrate()
+-            assertEquals(32, db.userVersion)
++            assertEquals(Schema.CURRENT_VERSION, db.userVersion)
+             assertEquals(0L, db.queryLong("SELECT journey FROM ui_settings WHERE id = 1"))
+             assertEquals(0L, db.queryLong("SELECT restore_step FROM ui_settings WHERE id = 1"))
+         }
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration32Test.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration32Test.kt
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration32Test.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration32Test.kt
+@@ -29,10 +29,10 @@
+             MigrationRunner(db, Schema.migrations.filter { it.version <= 31 }).migrate()
+             seedListed(db)
+ 
+-            assertEquals(listOf(32), MigrationRunner(db).migrate())
++            assertEquals(listOf(32, 33), MigrationRunner(db).migrate())
+             MigrationRunner(db).verifyIntegrity()
+ 
+-            assertEquals(32, db.userVersion)
++            assertEquals(Schema.CURRENT_VERSION, db.userVersion)
+             assertEquals("listed", db.queryString("SELECT state FROM inbox_blob"))
+             assertNull(db.queryBlob("SELECT local_object_id FROM inbox_blob"))
+             assertEquals(0L, db.queryLong("SELECT count(*) FROM mesh_delivery_attempt"))
+@@ -85,7 +85,7 @@
+                 listOf(ByteArray(16) { 69 }, deviceA, deviceB, ByteArray(300) { 70 }))
+             db.exec("UPDATE mesh_policy SET last_wall_seconds = 200 WHERE singleton = 1")
+ 
+-            assertEquals(listOf(32), MigrationRunner(db).migrate())
++            assertEquals(listOf(32, 33), MigrationRunner(db).migrate())
+ 
+             assertEquals(7L, db.queryLong("SELECT last_epoch FROM mesh_grant_epoch"))
+             assertArrayEquals(roleA, db.queryBlob("SELECT issuer_role FROM mesh_grant_epoch"))
+@@ -167,7 +167,7 @@
+             assertEquals(4L, db.queryLong("SELECT count(*) FROM mesh_queue"))
+             assertEquals(9L, db.queryLong("SELECT count(*) FROM mesh_transfer"))
+ 
+-            assertEquals(listOf(32), MigrationRunner(db).migrate())
++            assertEquals(listOf(32, 33), MigrationRunner(db).migrate())
+             MigrationRunner(db).verifyIntegrity()
+ 
+             // Three legacy retries of one peer become one durable slot, not three copy identities.
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration4Test.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration4Test.kt
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration4Test.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration4Test.kt
+@@ -136,7 +136,7 @@
+         assertEquals(3, beforeOps.size)
+         assertEquals(6, beforeDeliveries.size)
+ 
+-        assertEquals(listOf(4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++        assertEquals((4..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+         MigrationRunner(db).verifyIntegrity()
+ 
+         // Trigger and index rows are identical by (type, name, sql); the two table rows differ in
+@@ -205,7 +205,7 @@
+             listOf(bytes(32, 1), hash(3)),
+         )
+ 
+-        assertEquals(listOf(4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++        assertEquals((4..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+         MigrationRunner(db).verifyIntegrity()
+ 
+         val fetched = db.queryLong("SELECT relay_expiry_hour FROM inbox_blob WHERE blob_hash = ?", listOf(hash(1)))
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration8Test.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration8Test.kt
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration8Test.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/Migration8Test.kt
+@@ -207,7 +207,7 @@
+         assertEquals(4, before.getValue("dm_outbound_item").size)
+         assertEquals(3, before.getValue("dm_outbound_op").size)
+         for (table in MediaSchema.v1Tables) assertEquals("$table is empty before the migration", emptyList<String>(), before.getValue(table))
+-        assertEquals(listOf(8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++        assertEquals((8..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+         MigrationRunner(db).verifyIntegrity()
+         assertEquals(Schema.CURRENT_VERSION, db.userVersion)
+         val after = db.dump()
+@@ -586,7 +586,7 @@
+                 // Once the tables are emptied the same runner finishes (media_blobs first: the child).
+                 db.exec("DELETE FROM media_blobs")
+                 db.exec("DELETE FROM media")
+-                assertEquals(listOf(8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++                assertEquals((8..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+                 MigrationRunner(db).verifyIntegrity()
+             }
+         }
+@@ -603,7 +603,7 @@
+         assertEquals(schema, db.schemaSnapshot())
+         assertEquals(rows, db.dump())
+         db.exec("PRAGMA legacy_alter_table = OFF")
+-        assertEquals(listOf(8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++        assertEquals((8..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+     }
+ 
+     /**
+@@ -622,7 +622,7 @@
+         assertEquals(schema, db.schemaSnapshot())
+         assertEquals(rows, db.dump())
+         db.exec("DELETE FROM dm_reaction WHERE target_id = ?", listOf(bytes(16, 0xEE)))
+-        assertEquals(listOf(8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++        assertEquals((8..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+     }
+ 
+     /**
+@@ -648,7 +648,7 @@
+         assertEquals(rows, db.dump())
+         assertFalse(db.inTransaction)
+         db.exec("DELETE FROM namespace_relay WHERE namespace_id = ?", listOf(bytes(32, 0xEE)))
+-        assertEquals(listOf(8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++        assertEquals((8..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+         assertNull(db.queryLong("PRAGMA foreign_key_check"))
+     }
+ 
+@@ -683,7 +683,7 @@
+                 assertFalse(db.inTransaction)
+                 // A half-migrated database is refused, never used; then the same runner finishes the job.
+                 assertThrows(IllegalStateException::class.java) { MigrationRunner(db).verifyIntegrity() }
+-                assertEquals("statement $i", listOf(8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++                assertEquals("statement $i", (8..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+                 MigrationRunner(db).verifyIntegrity()
+                 assertEquals("statement $i", expected.first, db.schemaSnapshot())
+                 assertEquals("statement $i", expected.second, db.dump())
+@@ -696,7 +696,7 @@
+             assertEquals(7, db.userVersion)
+             assertEquals(schema, db.schemaSnapshot())
+             assertEquals(rows, db.dump())
+-            assertEquals(listOf(8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((8..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             assertEquals(expected.second, db.dump())
+         }
+         // §15.3's SCN-MF close-out: the migration enumeration above covered every statement of
+@@ -741,7 +741,7 @@
+                 assertEquals(rows, db.dump())
+                 assertFalse("dm_message_v8" in db.queryNames("table"))
+                 assertFalse("media_object" in db.queryNames("table"))
+-                assertEquals(listOf(8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++                assertEquals((8..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+                 MigrationRunner(db).verifyIntegrity()
+                 assertEquals(1L, db.queryLong("SELECT count(*) FROM dm_reaction"))
+             }
+@@ -759,7 +759,7 @@
+             applied
+         }
+         populatedV7().use { db ->
+-            assertEquals(listOf(8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), helperOpen(db))
++            assertEquals((8..Schema.CURRENT_VERSION).toList(), helperOpen(db))
+             MigrationRunner(db).verifyIntegrity()
+             assertEquals(MediaSchema.tables, db.queryNames("table").filter { it.startsWith("media_") }.toSet())
+         }
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/PersonaSchemaMigrationTest.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/PersonaSchemaMigrationTest.kt
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/PersonaSchemaMigrationTest.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/PersonaSchemaMigrationTest.kt
+@@ -26,9 +26,9 @@
+             )
+             assertNull(db.queryLong("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ch_persona'"))
+ 
+-            assertEquals(listOf(22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((22..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             MigrationRunner(db).verifyIntegrity()
+-            assertEquals(32, db.userVersion)
++            assertEquals(Schema.CURRENT_VERSION, db.userVersion)
+             assertEquals(1L, db.queryLong("SELECT count(*) FROM profile_scope"))
+             assertEquals(0L, db.queryLong("SELECT count(*) FROM ch_persona"))
+             assertEquals(1L, db.queryLong("SELECT count(*) FROM ch_pending_post WHERE kind = 8"))
+@@ -96,9 +96,9 @@
+                 listOf(item, contact),
+             )
+ 
+-            assertEquals(listOf(23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((23..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             MigrationRunner(db).verifyIntegrity()
+-            assertEquals(32, db.userVersion)
++            assertEquals(Schema.CURRENT_VERSION, db.userVersion)
+             assertEquals(1L, db.queryLong("SELECT count(*) FROM dm_outbound_item WHERE kind = 4 AND control_attempts = 2"))
+             assertEquals(1L, db.queryLong("SELECT count(*) FROM dm_outbound_op"))
+             assertEquals(1L, db.queryLong("SELECT count(*) FROM dm_pending_send"))
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/ProfileRepositoryTest.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/ProfileRepositoryTest.kt
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/ProfileRepositoryTest.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/ProfileRepositoryTest.kt
+@@ -96,9 +96,9 @@
+             )
+             assertNull(db.queryLong("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'profile_scope'"))
+ 
+-            assertEquals(listOf(21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((21..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             MigrationRunner(db).verifyIntegrity()
+-            assertEquals(32, db.userVersion)
++            assertEquals(Schema.CURRENT_VERSION, db.userVersion)
+             assertEquals(1L, db.queryLong("SELECT count(*) FROM ch_channel"))
+             assertEquals(0L, db.queryLong("SELECT count(*) FROM profile_scope"))
+             assertNull(db.queryLong("PRAGMA foreign_key_check"))
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/RekeySqlStoreTest.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/RekeySqlStoreTest.kt
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/RekeySqlStoreTest.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/RekeySqlStoreTest.kt
+@@ -22,9 +22,9 @@
+                 listOf(ByteArray(32), ByteArray(29) { 2 }),
+             )
+ 
+-            assertEquals(listOf(29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((29..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             MigrationRunner(db).verifyIntegrity()
+-            assertEquals(32, db.userVersion)
++            assertEquals(Schema.CURRENT_VERSION, db.userVersion)
+             assertEquals(1L, db.queryLong("SELECT count(*) FROM profile_scope"))
+             assertEquals(0L, db.queryLong("SELECT count(*) FROM rekey_artifact"))
+             assertNull(db.queryLong("PRAGMA foreign_key_check"))
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/SchemaAndMigrationTest.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/SchemaAndMigrationTest.kt
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/SchemaAndMigrationTest.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/SchemaAndMigrationTest.kt
+@@ -255,7 +255,7 @@
+     fun freshDatabaseMigratesToCurrentVersionWithAllTables() {
+         fresh().use { db ->
+             val applied = MigrationRunner(db).migrate()
+-            assertEquals(listOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), applied)
++            assertEquals((1..Schema.CURRENT_VERSION).toList(), applied)
+             assertEquals(Schema.CURRENT_VERSION, db.userVersion)
+             MigrationRunner(db).verifyIntegrity()
+             assertEquals(Schema.expectedTables, db.names("table"))
+@@ -362,8 +362,8 @@
+ 
+     @Test
+     fun currentVersionIsTheLastMigration() {
+-        assertEquals(32, Schema.CURRENT_VERSION)
+-        assertEquals(listOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), Schema.migrations.map { it.version })
++        assertEquals(33, Schema.CURRENT_VERSION)
++        assertEquals((1..33).toList(), Schema.migrations.map { it.version })
+         assertEquals(Schema.CURRENT_VERSION, Schema.migrations.maxOf { it.version })
+     }
+ 
+@@ -393,7 +393,7 @@
+     fun v1DatabaseWithDataMigratesToCurrentAndKeepsIt() {
+         atV1().use { db ->
+             seedV1Data(db)
+-            assertEquals(listOf(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((2..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             MigrationRunner(db).verifyIntegrity()
+             assertV1DataIntact(db)
+             assertEquals(Schema.expectedTables, db.names("table"))
+@@ -403,7 +403,7 @@
+     @Test
+     fun v2DatabaseWithDataMigratesToCurrentAndKeepsIt() {
+         atV2WithData().use { db ->
+-            assertEquals(listOf(3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((3..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             MigrationRunner(db).verifyIntegrity()
+             assertV1DataIntact(db)
+             assertV2DataIntact(db)
+@@ -436,7 +436,7 @@
+                 // Recovery path: once the tables are empty the migration succeeds (children first,
+                 // so no cascade of a parent hides a row the guard would have caught).
+                 for (empty in v1DmTables) db.exec("DELETE FROM $empty")
+-                assertEquals(table, listOf(4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++                assertEquals(table, (4..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+                 MigrationRunner(db).verifyIntegrity()
+                 assertV1DataIntact(db)
+                 assertV2DataIntact(db)
+@@ -478,7 +478,7 @@
+                 // Recovery path: once the tables are empty the migration succeeds (children first, so no
+                 // cascade of the parent hides a row the guard would have caught).
+                 for (empty in v1ChannelTables.reversed()) db.exec("DELETE FROM $empty")
+-                assertEquals(table, listOf(7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++                assertEquals(table, (7..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+                 MigrationRunner(db).verifyIntegrity()
+                 for (gone in v1ChannelTables) assertFalse(gone, gone in db.names("table"))
+                 assertV1DataIntact(db)
+@@ -529,7 +529,7 @@
+             assertEquals(3, db.userVersion)
+             assertEquals(before, db.schemaSnapshot())
+             db.exec("PRAGMA legacy_alter_table = OFF")
+-            assertEquals(listOf(4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((4..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             MigrationRunner(db).verifyIntegrity()
+             assertV2DataIntact(db)
+         }
+@@ -552,7 +552,7 @@
+             assertV1DataIntact(db)
+             // Recovery path: once the table is empty the migration succeeds.
+             db.exec("DELETE FROM relay_queue")
+-            assertEquals(listOf(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((2..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             assertV1DataIntact(db)
+         }
+     }
+@@ -586,7 +586,7 @@
+                 assertThrows(IllegalStateException::class.java) { MigrationRunner(db).verifyIntegrity() }
+                 // Recovery path: once the table is empty the migration succeeds.
+                 db.exec("DELETE FROM $table")
+-                assertEquals(listOf(3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++                assertEquals((3..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+                 MigrationRunner(db).verifyIntegrity()
+                 assertV1DataIntact(db)
+                 assertV2DataIntact(db)
+@@ -641,7 +641,7 @@
+                 assertEquals("statement $i", before, db.schemaSnapshot())
+                 assertV1DataIntact(db)
+                 assertFalse(db.inTransaction)
+-                assertEquals(listOf(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++                assertEquals((2..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+                 MigrationRunner(db).verifyIntegrity()
+                 assertV1DataIntact(db)
+             }
+@@ -652,7 +652,7 @@
+             assertThrows(IllegalStateException::class.java) { MigrationRunner(FailOnVersionBump(db, 2)).migrate() }
+             assertEquals(1, db.userVersion)
+             assertEquals(before, db.schemaSnapshot())
+-            assertEquals(listOf(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((2..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+         }
+     }
+ 
+@@ -669,7 +669,7 @@
+                 assertV1DataIntact(db)
+                 assertV2DataIntact(db)
+                 assertFalse(db.inTransaction)
+-                assertEquals(listOf(3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++                assertEquals((3..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+                 MigrationRunner(db).verifyIntegrity()
+                 assertV1DataIntact(db)
+                 assertV2DataIntact(db)
+@@ -680,7 +680,7 @@
+             assertThrows(IllegalStateException::class.java) { MigrationRunner(FailOnVersionBump(db, 3)).migrate() }
+             assertEquals(2, db.userVersion)
+             assertEquals(before, db.schemaSnapshot())
+-            assertEquals(listOf(3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((3..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             assertV2DataIntact(db)
+         }
+     }
+@@ -700,7 +700,7 @@
+                 assertV1DataIntact(db)
+                 assertV2DataIntact(db)
+                 assertFalse(db.inTransaction)
+-                assertEquals(listOf(4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++                assertEquals((4..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+                 MigrationRunner(db).verifyIntegrity()
+                 assertV1DataIntact(db)
+                 assertV2DataIntact(db)
+@@ -711,7 +711,7 @@
+             assertThrows(IllegalStateException::class.java) { MigrationRunner(FailOnVersionBump(db, 4)).migrate() }
+             assertEquals(3, db.userVersion)
+             assertEquals(before, db.schemaSnapshot())
+-            assertEquals(listOf(4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((4..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             assertV2DataIntact(db)
+         }
+     }
+@@ -734,7 +734,7 @@
+                 assertFalse(db.inTransaction)
+                 // Until the upgrade completes the database is refused, and then it migrates again.
+                 assertThrows(IllegalStateException::class.java) { MigrationRunner(db).verifyIntegrity() }
+-                assertEquals(listOf(5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++                assertEquals((5..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+                 MigrationRunner(db).verifyIntegrity()
+                 assertV1DataIntact(db)
+                 assertV2DataIntact(db)
+@@ -745,7 +745,7 @@
+             assertThrows(IllegalStateException::class.java) { MigrationRunner(FailOnVersionBump(db, 5)).migrate() }
+             assertEquals(4, db.userVersion)
+             assertEquals(before, db.schemaSnapshot())
+-            assertEquals(listOf(5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((5..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             assertV2DataIntact(db)
+         }
+     }
+@@ -772,7 +772,7 @@
+                 assertFalse(db.inTransaction)
+                 // Until the upgrade completes the database is refused, and then it migrates again.
+                 assertThrows(IllegalStateException::class.java) { MigrationRunner(db).verifyIntegrity() }
+-                assertEquals(listOf(6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++                assertEquals((6..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+                 MigrationRunner(db).verifyIntegrity()
+                 assertV1DataIntact(db)
+                 assertV2DataIntact(db)
+@@ -783,7 +783,7 @@
+             assertThrows(IllegalStateException::class.java) { MigrationRunner(FailOnVersionBump(db, 6)).migrate() }
+             assertEquals(5, db.userVersion)
+             assertEquals(before, db.schemaSnapshot())
+-            assertEquals(listOf(6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((6..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             assertV2DataIntact(db)
+         }
+     }
+@@ -805,7 +805,7 @@
+                 assertV1DataIntact(db)
+                 // Until the upgrade completes, the database is refused.
+                 assertThrows(IllegalStateException::class.java) { MigrationRunner(db).verifyIntegrity() }
+-                assertEquals(listOf(3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++                assertEquals((3..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+                 MigrationRunner(db).verifyIntegrity()
+             }
+         }
+@@ -821,7 +821,7 @@
+             assertTrue("rollback must remove partially created tables, found $tables", tables.isEmpty())
+             // Recovery path: the same runner succeeds once the fault is gone.
+             db.failOnStatementContaining = null
+-            assertEquals(listOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((1..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+         }
+     }
+ 
+@@ -835,18 +835,18 @@
+             applied
+         }
+         fresh().use { db ->
+-            assertEquals(listOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), helperOpen(db))
++            assertEquals((1..Schema.CURRENT_VERSION).toList(), helperOpen(db))
+             MigrationRunner(db).verifyIntegrity()
+             assertEquals(emptyList<Int>(), MigrationRunner(db).migrate())
+         }
+         atV1().use { db ->
+             seedV1Data(db)
+-            assertEquals(listOf(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), helperOpen(db))
++            assertEquals((2..Schema.CURRENT_VERSION).toList(), helperOpen(db))
+             MigrationRunner(db).verifyIntegrity()
+             assertV1DataIntact(db)
+         }
+         atV2WithData().use { db ->
+-            assertEquals(listOf(3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), helperOpen(db))
++            assertEquals((3..Schema.CURRENT_VERSION).toList(), helperOpen(db))
+             MigrationRunner(db).verifyIntegrity()
+             assertV1DataIntact(db)
+             assertV2DataIntact(db)
+diff --git a/ghost/android/storage/src/test/kotlin/org/ghost/storage/TopicSchemaMigrationTest.kt b/ghost/android/storage/src/test/kotlin/org/ghost/storage/TopicSchemaMigrationTest.kt
+--- a/ghost/android/storage/src/test/kotlin/org/ghost/storage/TopicSchemaMigrationTest.kt
++++ b/ghost/android/storage/src/test/kotlin/org/ghost/storage/TopicSchemaMigrationTest.kt
+@@ -20,9 +20,9 @@
+             )
+             pending(db, 2, 1)
+ 
+-            assertEquals(listOf(20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32), MigrationRunner(db).migrate())
++            assertEquals((20..Schema.CURRENT_VERSION).toList(), MigrationRunner(db).migrate())
+             MigrationRunner(db).verifyIntegrity()
+-            assertEquals(32, db.userVersion)
++            assertEquals(Schema.CURRENT_VERSION, db.userVersion)
+             assertEquals(0L, db.queryLong("SELECT count(*) FROM profile_scope"))
+             assertEquals(1L, db.queryLong("SELECT count(*) FROM ch_post WHERE kind = 1"))
+             assertEquals(1L, db.queryLong("SELECT count(*) FROM ch_reaction"))

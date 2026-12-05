@@ -188,7 +188,9 @@ try {
     Install-Binding $B $C $bc $cb
     Install-Binding $C $B $cb $bc
     Install-Binding $A $C $ac $ca
+    Install-Grant $A $B $ab $ba
     Install-Grant $B $A $ba $ab
+    Install-Grant $B $C $bc $cb
     Install-Grant $C $B $cb $bc
     foreach ($device in $A, $B, $C) { Set-MeshPolicy $device 'true' }
     Install-Grant $A $B $ab $ba $ac

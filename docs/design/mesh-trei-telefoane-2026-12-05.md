@@ -28,7 +28,7 @@ Pentru operator, cu serialele ADB ale celor trei telefoane:
 & 'D:\Forum\ghost\scripts\device\mesh-three-phone.ps1' -Run -A 'SERIAL-A' -B 'SERIAL-B' -C 'SERIAL-C' -Apk 'D:\ghmesh-251205-triplet.apk'
 ```
 
-## Rezultat fizic
+## Prima rulare fizică
 
 Toate trei telefoanele au fost în mod avion, fără rețea implicită. C avea radioul Wi-Fi oprit când A a creat mesajul nou `ghost forward f37d9f6fe8d94c79`. Scriptul a înregistrat obiectul și amprenta criptogramei pe A.
 
@@ -37,3 +37,14 @@ La pornirea sesiunii A–B, instrumentarea de pe A a returnat `unavailable:curre
 `MeshDeviceBook.rendezvous` are nevoie de granturi `communicate` active în ambele sensuri. `MeshStore.grantBetween` și `MeshStore.forwardGrantsBetween` validează fiecare tip față de același ultim epoch al perechii direcționale. Când scriptul emite un grant `forward`, grantul anterior `communicate` din aceeași direcție iese din uz. Traseul are nevoie de ambele autorizații, cu verificările de semnătură, expirare și revocare active.
 
 Rularea confirmă și corecția din script pentru propagarea căii ADB și a numelui instrumentării în joburile PowerShell.
+
+## Confirmare fizică după corecție
+
+Schema 33 păstrează o autorizație curentă pentru fiecare operație și același prag global anti-replay pentru fiecare direcție. Migrarea nu reactivează granturile înlocuite. Scriptul pregătește granturile de conectare în ambele direcții înainte de emiterea celor de retransmitere. [Patch-ul aplicat în copia de laborator](../../output/mesh-direct-samsung-2026-12-05/autorizatii-mesh-coexistenta.patch)
+
+Toate cele trei Samsung au pornit proba în mod avion, cu Wi-Fi activ și fără rețea implicită. Mesajul măsurat a fost `ghost forward d8c20c05b4d74957`.
+
+1. **A → B.** Wi-Fi era oprit pe C. B a preluat obiectul și l-a păstrat în coada persistentă. După oprirea și repornirea procesului Ghost pe B, amprenta criptogramei din coadă era aceeași cu cea calculată pe A.
+2. **B → C.** Wi-Fi era oprit pe A. C a primit mesajul exact o dată în conversația cu A. B a verificat confirmarea semnată de C și a eliminat obiectul confirmat din coadă. Criptograma înregistrată pe C avea aceeași amprentă.
+
+APK-ul Gate verificat are SHA-256 `4086F6B04B9ECFC13BF67B17A21B5B94418F7F50CD6339E1D43155146EE9C28F`. Cele 34 de teste JVM din modulul `mesh-store` au trecut.
