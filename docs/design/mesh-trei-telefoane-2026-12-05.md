@@ -1,0 +1,29 @@
+# Probă GHOST cu trei telefoane
+
+## Coordonare
+
+Pregătirea rulează din copia de laborator `D:\ghmesh-251205`, pe branch-ul `codex/mesh-direct-samsung`, pornind de la checkpointul `22f275a6`. Sesiunea preia instrumentarea Gate și un script nou pentru probă. Codul comun din `D:\Forum` este folosit pentru coordonare.
+
+## Dovada cerută
+
+1. A și C își verifică identitățile și pregătesc sesiunea DM. A–B și B–C autorizează legăturile locale și granturile de retransmisie, cu destinația limitată la C. C verifică dispozitivul lui A din QR pentru a putea autentifica mesajul retransmis.
+2. Cu toate telefoanele fără rută către internet și cu radioul Wi-Fi al lui C oprit, A trimite un text nou către C. B îl preia de la A. Citim din stocarea persistentă a lui B înregistrarea aceluiași obiect criptat.
+3. Oprim sesiunea și radioul Wi-Fi al lui A. Repornim doar procesul de test de pe B pentru a verifica persistența. Pornim Wi-Fi pe C și deschidem legătura B–C.
+4. C vede textul exact o singură dată în conversația cu A. B înregistrează confirmarea semnată de C pentru același obiect și scoate copia din coada de transport. Gruparea după ID-ul obiectului împiedică confundarea mesajului nou cu traficul de pregătire.
+
+USB este folosit la instalare, pregătirea identităților sintetice și controlul probei. Mesajul măsurat este produs de motorul DM de pe A și trece prin Wi-Fi Aware. Confirmarea finală este verificată pe B, deoarece A lipsește din a doua etapă.
+
+Proba folosește două întâlniri radio succesive. Izolarea lui A de C rezultă din oprirea radioului lui C în prima etapă și al lui A în a doua. O probă de distanță, cu toate radiourile pornite, necesită măsurarea separată a razei în locul ales pentru test.
+
+## Executare și stare
+
+- [Scriptul Windows](../../ghost/scripts/device/mesh-three-phone.ps1) face doar inventarul ADB dacă este apelat fără `-Run`. Rularea completă cere trei dispozitive USB distincte și autorizate, Wi-Fi Aware, Android API 29 sau mai nou și ARM64 pentru biblioteca nativă din acest APK. Toate telefoanele pornesc în mod avion, cu Wi-Fi activ și fără rețea implicită. Scriptul comută radiourile lui A și C și le restaurează la ieșire. Proba se oprește dacă se detectează o rețea implicită.
+- APK-ul compilat este `D:\ghmesh-251205-triplet.apk`, cu ID separat `org.ghost.app.meshtriplet` și SHA-256 `C78B80CCCD89528DA6DBE1C5AD40F681B017078E75B83485464B212D70B1CF31`. Instrumentarea sa este în copia de laborator, în `GateInstrumentation.kt` și `MeshForwardProbe.kt`. Profilurile sunt sintetice și pregătirea poate folosi pachete publice de chei transferate prin USB.
+- [Patch-ul de laborator](../../output/mesh-direct-samsung-2026-12-05/pregatire-trei-telefoane.patch) se aplică peste copia de lucru care a produs APK-ul celor două Samsunguri. El conține diferențele pentru instrumentare și ID-ul dedicat.
+- Rolurile propuse sunt A pe SM-N986B și B pe SM-S918B. Ambele au confirmat Wi-Fi Aware și ARM64. APK-ul separat a fost instalat pe ambele, iar autotestul nativ pentru reîncapsularea obiectului și păstrarea dovezii de origine a trecut. Inventarul ADB nu include încă un al treilea telefon. Sesiunile fizice succesive și dovada livrării pe C sunt în așteptare.
+
+Pentru operator, cu serialele ADB ale celor trei telefoane:
+
+```powershell
+& 'D:\Forum\ghost\scripts\device\mesh-three-phone.ps1' -Run -A 'SERIAL-A' -B 'SERIAL-B' -C 'SERIAL-C' -Apk 'D:\ghmesh-251205-triplet.apk'
+```

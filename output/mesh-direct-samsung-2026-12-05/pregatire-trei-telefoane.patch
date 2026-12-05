@@ -1,0 +1,247 @@
+--- a/ghost/android/app/src/gate/kotlin/org/ghost/app/gate/GateInstrumentation.kt
++++ b/ghost/android/app/src/gate/kotlin/org/ghost/app/gate/GateInstrumentation.kt
+@@ -1176,6 +1176,57 @@
+             "mesh-fixture-activate" -> meshFixtureActivate(app, out)
+             "mesh-fixture-bundle-export" -> meshFixtureBundleExport(app, out)
+             "mesh-fixture-bundle-import" -> meshFixtureBundleImport(app, out)
++            "mesh-forward-device-qr" -> {
++                requireIsolatedMeshFixture(app)
++                messaging(app)
++                val own = checkNotNull(app.meshDevices.own(unhex(require(ARG_CONTACT))))
++                try {
++                    val id = ByteArray(16).also(java.security.SecureRandom()::nextBytes)
++                    out.putString("payload", org.ghost.transport.local.MeshPairing(id, own.public, null).encode())
++                } finally {
++                    own.clear()
++                }
++            }
++            "mesh-forward-contact" -> {
++                requireIsolatedMeshFixture(app)
++                messaging(app)
++                val card = org.ghost.crypto.bridge.DmCards.parse(unhex(require("card")))
++                check(card is org.ghost.crypto.bridge.DmCards.ParseResult.Ok) { "invalid contact card" }
++                val sql = checkNotNull(app.openDatabaseDirectly())
++                sql.query("SELECT contact_id, establishment FROM dm_contact " +
++                    "WHERE identity_pk = ? AND trust_state = 'verified'", listOf(card.card.identityPk)) {
++                    out.putString("contact", OrderDigests.hex(it.blob(0)))
++                    out.putString("establishment", it.string(1))
++                }
++            }
++            "mesh-forward-wake" -> {
++                requireIsolatedMeshFixture(app)
++                messaging(app)
++                val done = java.util.concurrent.CountDownLatch(1)
++                app.messagingWiring.onAlarm { done.countDown() }
++                check(done.await(10, java.util.concurrent.TimeUnit.SECONDS)) { "DM actor did not finish its pass" }
++            }
++            "mesh-forward-enqueue", "mesh-forward-observe", "mesh-forward-session" -> {
++                requireIsolatedMeshFixture(app)
++                val probe = MeshForwardProbe(app, messaging(app), out)
++                val tag = require("tag")
++                when (cmd) {
++                    "mesh-forward-enqueue" -> probe.enqueue(contact(), tag)
++                    "mesh-forward-observe" -> probe.observe(contact(), unhex(require("object")), tag)
++                    "mesh-forward-session" -> {
++                        val role = require("role")
++                        val messageContact = ContactId(unhex(require("destination")))
++                        val activity = startActivitySync(android.content.Intent(
++                            app, androidx.activity.ComponentActivity::class.java,
++                        ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
++                        try {
++                            probe.session(role, contact(), messageContact, unhex(require("object")), tag)
++                        } finally {
++                            runOnMainSync { activity.finish() }
++                        }
++                    }
++                }
++            }
+             "mesh-text-session" -> meshTextSession(app, out)
+             "mesh-radio-session" -> meshRadioSession(app, out)
+             "mesh-call-session" -> {
+@@ -1360,7 +1411,7 @@
+ 
+     /** Exercises normal DM send/read with an authenticated, foreground-only local session. */
+     private fun requireIsolatedMeshFixture(app: GhostApp) {
+-        check(app.packageName == "org.ghost.app.meshgate") { "only the dedicated mesh test app can run this fixture" }
++        check(app.packageName == "org.ghost.app.meshtriplet") { "only the dedicated mesh test app can run this fixture" }
+         val networks = app.getSystemService(android.net.ConnectivityManager::class.java)
+         check(networks != null && networks.activeNetwork == null) { "isolate the test phone first" }
+     }
+--- /dev/null
++++ b/ghost/android/app/src/gate/kotlin/org/ghost/app/gate/MeshForwardProbe.kt
+@@ -0,0 +1,164 @@
++package org.ghost.app.gate
++
++import android.net.ConnectivityManager
++import android.os.Bundle
++import android.os.SystemClock
++import org.ghost.app.GhostApp
++import org.ghost.app.LocalMeshService
++import org.ghost.app.localMesh
++import org.ghost.app.meshDevices
++import org.ghost.messaging.api.ContactId
++import org.ghost.messaging.api.Messaging
++import org.ghost.messaging.api.SendResult
++import java.security.MessageDigest
++
++/** Gate-only assertions on the real DM and mesh stores. Never injects a probe message at the relay. */
++internal class MeshForwardProbe(
++    private val app: GhostApp,
++    private val messaging: Messaging,
++    private val output: Bundle,
++) {
++    private val sql = checkNotNull(app.openDatabaseDirectly()) { "fixture database unavailable" }
++
++    fun enqueue(destination: ContactId, tag: String) {
++        val text = text(tag)
++        checkOffline()
++        val previous = messaging.conversation(destination, 32, null)
++        check(previous.none { it.outgoing && it.text == text }) { "use a fresh test tag" }
++        check(messaging.send(destination, text, null) == SendResult.QUEUED) { "DM send was refused" }
++        // Give the ordinary DM actor its time trigger while the test device is isolated.
++        app.messagingWiring.onAlarm()
++        val message = messaging.conversation(destination, 32, null).single { it.outgoing && it.text == text }
++        var operation: ByteArray? = null
++        var ciphertextHash: ByteArray? = null
++        waitFor("DM ciphertext was not committed", 120_000L) {
++            sql.query(
++                "SELECT o.operation_id, o.blob_hash FROM dm_outbound_item i " +
++                    "JOIN dm_outbound_op d ON d.item_id = i.item_id JOIN outbox_op o ON o.operation_id = d.operation_id " +
++                    "WHERE i.contact_id = ? AND i.message_ref = ? AND o.ciphertext IS NOT NULL",
++                listOf(destination.toByteArray(), message.id.toByteArray()),
++            ) {
++                operation = it.blob(0)
++                ciphertextHash = it.blob(1)
++            }
++            operation != null
++        }
++        output.putString("object", OrderDigests.hex(checkNotNull(operation)))
++        output.putString("ciphertext.hash", OrderDigests.hex(checkNotNull(ciphertextHash)))
++    }
++
++    /** Reads B's durable queue or C's conversation in a fresh instrumentation process. */
++    fun observe(originContact: ContactId, objectId: ByteArray, tag: String) {
++        checkOffline()
++        val text = text(tag)
++        require(objectId.size == 16)
++        output.putInt("incoming.copies", copies(originContact, text))
++        reportQueue(objectId)
++    }
++
++    fun session(role: String, neighbor: ContactId, author: ContactId, objectId: ByteArray, tag: String) {
++        require(role in setOf("origin", "custody", "forward", "recipient") && objectId.size == 16)
++        val text = text(tag)
++        checkOffline()
++        val neighborId = neighbor.toByteArray()
++        val peer = checkNotNull(app.meshDevices.peer(neighborId)) { "the radio peer needs a verified QR binding" }
++        val now = System.currentTimeMillis() / 1_000L
++        val rendezvous = checkNotNull(app.meshDevices.rendezvous(neighborId, now)) { "current directional mesh grants required" }
++        val local = app.localMesh
++        val policy = checkNotNull(local.policy())
++        check(policy.mode.name == "LOCAL_ONLY" && !policy.gateway) { "use only the local mesh transport" }
++        try {
++            check(local.start(neighborId, rendezvous)) { "local radio refused: " + local.state }
++            waitFor("local link did not authenticate", 35_000L) { local.state == LocalMeshService.State.CONNECTED }
++            output.putString("link", local.state.name)
++            when (role) {
++                "origin" -> waitFor("the custody peer did not close the first session", 85_000L) {
++                    local.state == LocalMeshService.State.OFF
++                }
++
++                "custody" -> {
++                    waitFor("B did not persist the expected encrypted object", 60_000L) {
++                        reportQueue(objectId, peer.deviceId)
++                    }
++                    // Both instrumentation processes get time to observe the authenticated session.
++                    SystemClock.sleep(1_500L)
++                }
++
++                "forward" -> {
++                    waitFor("B did not verify C's delivery acknowledgement", 65_000L) {
++                        count(
++                            "SELECT count(*) FROM mesh_receipt WHERE inner_id = ? AND kind = 'delivery' AND device_id = ?",
++                            objectId, peer.deviceId,
++                        ) == 1
++                    }
++                    check(!reportQueue(objectId)) { "the confirmed item is still in B's queue" }
++                    output.putBoolean("delivery.receipt", true)
++                }
++
++                "recipient" -> {
++                    waitFor("C did not receive the exact DM from A", 60_000L) { copies(author, text) > 0 }
++                    check(copies(author, text) == 1) { "the destination shows a duplicate" }
++                    var digest: ByteArray? = null
++                    sql.query("SELECT blob_hash FROM inbox_blob WHERE local_object_id = ?", listOf(objectId)) {
++                        digest = it.blob(0)
++                    }
++                    output.putInt("incoming.copies", 1)
++                    output.putString("ciphertext.hash", OrderDigests.hex(checkNotNull(digest) {
++                        "the received packet is not linked to the expected mesh object"
++                    }))
++                    SystemClock.sleep(1_500L)
++                }
++            }
++            checkOffline()
++            output.putString("result", "PASSED")
++        } finally {
++            rendezvous.fill(0)
++            local.stop()
++        }
++    }
++
++    private fun reportQueue(objectId: ByteArray, expectedOrigin: ByteArray? = null): Boolean {
++        var saved = false
++        sql.query(
++            "SELECT ciphertext, origin_device, hop_count FROM mesh_queue WHERE inner_id = ? AND state IN ('queued', 'custody')",
++            listOf(objectId),
++        ) {
++            val origin = it.blob(1)
++            check(expectedOrigin == null || MessageDigest.isEqual(origin, expectedOrigin)) { "unexpected object origin" }
++            output.putString("ciphertext.hash", OrderDigests.hex(MessageDigest.getInstance("SHA-256").digest(it.blob(0))))
++            output.putInt("hop.count", it.long(2).toInt())
++            saved = true
++        }
++        output.putBoolean("queue.saved", saved)
++        return saved
++    }
++
++    private fun count(query: String, vararg args: ByteArray): Int {
++        var result = 0
++        sql.query(query, args.toList()) { result = it.long(0).toInt() }
++        return result
++    }
++
++    private fun copies(author: ContactId, text: String): Int =
++        messaging.conversation(author, 32, null).count { !it.outgoing && it.text == text }
++
++    private fun text(tag: String): String {
++        require(tag.matches(Regex("[0-9a-f]{16}")))
++        return "ghost forward $tag"
++    }
++
++    private fun waitFor(error: String, timeoutMillis: Long, condition: () -> Boolean) {
++        val deadline = SystemClock.elapsedRealtime() + timeoutMillis
++        do {
++            checkOffline()
++            if (condition()) return
++            SystemClock.sleep(250L)
++        } while (SystemClock.elapsedRealtime() < deadline)
++        error(error)
++    }
++
++    private fun checkOffline() {
++        val networks = checkNotNull(app.getSystemService(ConnectivityManager::class.java))
++        check(networks.activeNetwork == null) { "the phone has an external default network" }
++    }
++}
+--- a/ghost/android/app/build.gradle.kts
++++ b/ghost/android/app/build.gradle.kts
+@@ -82,7 +82,7 @@
+         // `gate` source set of their own resolve to their debug variant.
+         create("gate") {
+             initWith(getByName("debug"))
+-            applicationIdSuffix = ".meshgate"
++            applicationIdSuffix = ".meshtriplet"
+             matchingFallbacks += listOf("debug")
+             signingConfig = signingConfigs.getByName("debug")
+         }
