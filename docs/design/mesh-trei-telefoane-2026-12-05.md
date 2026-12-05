@@ -48,3 +48,11 @@ Toate cele trei Samsung au pornit proba în mod avion, cu Wi-Fi activ și fără
 2. **B → C.** Wi-Fi era oprit pe A. C a primit mesajul exact o dată în conversația cu A. B a verificat confirmarea semnată de C și a eliminat obiectul confirmat din coadă. Criptograma înregistrată pe C avea aceeași amprentă.
 
 APK-ul Gate verificat are SHA-256 `4086F6B04B9ECFC13BF67B17A21B5B94418F7F50CD6339E1D43155146EE9C28F`. Cele 34 de teste JVM din modulul `mesh-store` au trecut.
+
+## Confirmare după rebootul complet al lui B
+
+Proba din 5 decembrie 2026 a folosit același APK Gate și opțiunea `-Run -RebootRelay`. Cu C fără Wi-Fi, B (SM-S918B) a preluat mesajul nou `ghost forward 621bd30356d94e34` și a scris criptograma în coadă.
+
+Scriptul a oprit radiourile Wi-Fi de pe A și B și a repornit B prin USB. ID-ul Linux de boot s-a schimbat de la `a699f38b-d816-4f2f-96a4-98d079bdf751` la `59c05a44-edbd-475e-abf7-d9138f9eb3a8`. După ce Android a terminat pornirea, B era în mod avion, fără rețea implicită și cu Wi-Fi încă oprit. B păstra criptograma în coadă, cu aceeași amprentă ca pe A.
+
+Cu A fără Wi-Fi, B i-a livrat mesajul lui C prin Wi-Fi Aware. C l-a înregistrat o singură dată în conversația cu A. B a verificat confirmarea semnată de C și a eliminat copia confirmată din coadă. La ieșire, scriptul a verificat izolarea radio înainte de restaurarea setărilor inițiale de rețea.

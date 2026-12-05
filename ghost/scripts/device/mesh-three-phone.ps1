@@ -2,7 +2,8 @@
 param(
     [string]$A, [string]$B, [string]$C, [string]$Apk,
     [string]$Adb = "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe",
-    [switch]$Run
+    [switch]$Run,
+    [switch]$RebootRelay
 )
 
 $ErrorActionPreference = 'Stop'
@@ -56,6 +57,53 @@ function Set-Wifi([string]$Device, [bool]$Enabled) {
         Start-Sleep -Milliseconds 500
     }
     throw "Wi-Fi radio failed to change state on $Device."
+}
+
+function Get-BootId([string]$Device) {
+    $bootId = (Invoke-Adb $Device @('shell', 'cat', '/proc/sys/kernel/random/boot_id')) -join ''
+    if ($bootId -notmatch '^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$') {
+        throw "No valid Linux boot ID reported on $Device."
+    }
+    $bootId
+}
+
+function Restart-Relay([string]$Device) {
+    Assert-Isolated $Device $false
+    $previous = Get-BootId $Device
+    "B boot ID before reboot: $previous"
+    $null = Invoke-Adb $Device @('reboot')
+
+    $booted = $false
+    $deadline = (Get-Date).AddMinutes(4)
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Seconds 3
+        $state = (& $Adb -s $Device get-state 2>$null) -join ''
+        if ($LASTEXITCODE -ne 0 -or $state -ne 'device') { continue }
+        $bootId = Get-BootId $Device
+        $completed = (Invoke-Adb $Device @('shell', 'getprop', 'sys.boot_completed')) -join ''
+        if ($bootId -ne $previous -and $completed -eq '1') { $booted = $true; break }
+    }
+    if (!$booted) { throw 'B did not report a new completed Android boot.' }
+    "B boot ID after reboot: $bootId"
+    Assert-Isolated $Device $false
+    $null = Invoke-Adb $Device @('shell', 'input', 'keyevent', 'KEYCODE_WAKEUP')
+
+    $deadline = (Get-Date).AddMinutes(8)
+    $announced = $false
+    while ((Get-Date) -lt $deadline) {
+        $userState = (Invoke-Adb $Device @('shell', 'am', 'get-started-user-state', '0')) -join ''
+        if ($userState -eq 'RUNNING_UNLOCKED') {
+            Assert-Isolated $Device $false
+            'B Android user storage unlocked; radio still off'
+            return
+        }
+        if (!$announced) {
+            'ACTION REQUIRED: unlock B after Android reboot to open the encrypted app database'
+            $announced = $true
+        }
+        Start-Sleep -Seconds 5
+    }
+    throw 'B rebooted, but Android user storage stayed locked.'
 }
 
 function Get-VerifiedContact([string]$Device, [string]$Card) {
@@ -235,16 +283,29 @@ try {
     Expect $first[1]['queue.saved'] 'true' 'B ciphertext custody'
     Expect $first[1]['hop.count'] '0' 'Original hop count'
     Expect $first[1]['ciphertext.hash'] $message['ciphertext.hash'] 'A-to-B ciphertext digest'
+    if ($RebootRelay) { 'PASS A to B, ciphertext committed before reboot' }
 
     Assert-Isolated $C $false
     $before = Invoke-Gate $C (@('cmd', 'mesh-forward-observe', 'contact', $ca) + $probe)
     Expect $before['incoming.copies'] '0' 'C before forwarding'
     Set-Wifi $A $false
-    $null = Invoke-Adb $B @('shell', 'am', 'force-stop', $app)
+    if ($RebootRelay) {
+        Set-Wifi $B $false
+        Assert-Isolated $A $false
+        Assert-Isolated $C $false
+        Restart-Relay $B
+    } else {
+        $null = Invoke-Adb $B @('shell', 'am', 'force-stop', $app)
+    }
     $saved = Invoke-Gate $B (@('cmd', 'mesh-forward-observe', 'contact', $ba) + $probe)
-    Expect $saved['queue.saved'] 'true' 'B ciphertext after process restart'
+    Expect $saved['queue.saved'] 'true' 'B ciphertext after restart'
     Expect $saved['ciphertext.hash'] $message['ciphertext.hash'] 'Durable ciphertext digest'
-    'PASS A to B, with durable ciphertext after a process restart'
+    if ($RebootRelay) {
+        'PASS B retained the same ciphertext after a full Android reboot'
+        Set-Wifi $B $true
+    } else {
+        'PASS A to B, with durable ciphertext after a process restart'
+    }
 
     Set-Wifi $C $true
     Assert-Isolated $A $false
@@ -263,7 +324,8 @@ try {
     'PASS B to C, exact DM received once and signed confirmation verified on B'
 } finally {
     if ($touchWifi) {
-        foreach ($device in $A, $C) {
+        $wifiDevices = if ($RebootRelay) { @($A, $B, $C) } else { @($A, $C) }
+        foreach ($device in $wifiDevices) {
             try { Set-Wifi $device $true } catch { Write-Warning $_ }
         }
     }
