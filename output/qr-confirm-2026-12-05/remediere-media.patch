@@ -1,0 +1,1097 @@
+diff --git a/ghost/android/app/src/main/kotlin/org/ghost/app/MainActivity.kt b/ghost/android/app/src/main/kotlin/org/ghost/app/MainActivity.kt
+--- a/ghost/android/app/src/main/kotlin/org/ghost/app/MainActivity.kt
++++ b/ghost/android/app/src/main/kotlin/org/ghost/app/MainActivity.kt
+@@ -315,7 +315,7 @@
+         app?.clearRekeyAuthorization()
+         // §3.3's hide duties run at every hide that is not a configuration change: content state
+         // drops now, not when the timeout decides to lock.
+-        ContentLock.lockContent()
++        ContentLock.hideContent()
+         app?.presence?.onWindowHidden()
+         hiddenAtMs = SystemClock.elapsedRealtime()
+         // Q5/DR-01: timeout 0 locks at the hide itself, not only when the user returns. The strict
+diff --git a/ghost/android/app/src/main/kotlin/org/ghost/app/MessagingWiring.kt b/ghost/android/app/src/main/kotlin/org/ghost/app/MessagingWiring.kt
+--- a/ghost/android/app/src/main/kotlin/org/ghost/app/MessagingWiring.kt
++++ b/ghost/android/app/src/main/kotlin/org/ghost/app/MessagingWiring.kt
+@@ -70,16 +70,17 @@
+     /** §10.5's trim half for the media layer: the preview cache goes when the UI hides. */
+     fun onMediaTrim() = Unit
+ 
+-    fun ownLocalScopes(): List<ByteArray> = emptyList()
+-    fun localScopes(contactId: ByteArray): List<ByteArray> = emptyList()
+-    fun localPending(contactId: ByteArray, limit: Int = 32): List<org.ghost.messaging.engine.LocalDmEnvelope> = emptyList()
++    fun ownLocalScopes(includeMedia: Boolean): List<ByteArray> = emptyList()
++    fun localScopes(contactId: ByteArray, includeMedia: Boolean): List<ByteArray> = emptyList()
++    fun localPending(contactId: ByteArray, limit: Int, includeMedia: Boolean): List<org.ghost.messaging.engine.LocalDmEnvelope> = emptyList()
+     fun localPendingScope(scope: ByteArray, limit: Int = 32): List<org.ghost.messaging.engine.LocalDmEnvelope> = emptyList()
+     fun depositLocal(namespace: org.ghost.sync.api.NamespaceId, ciphertext: ByteArray, expiryEpochSeconds: Long): Boolean = false
+     fun depositLocalOutcome(namespace: org.ghost.sync.api.NamespaceId, ciphertext: ByteArray,
+-        expiryEpochSeconds: Long, localObjectId: ByteArray): org.ghost.sync.api.LocalDepositOutcome =
++        expiryEpochSeconds: Long, localObjectId: ByteArray, direct: Boolean): org.ghost.sync.api.LocalDepositOutcome =
+         org.ghost.sync.api.LocalDepositOutcome.REFUSED
+     fun depositGateway(namespace: org.ghost.sync.api.NamespaceId, ciphertext: ByteArray, expiryEpochSeconds: Long): Boolean = false
+-    fun markLocalDelivered(operationId: ByteArray): Boolean = false
++    fun markLocalDelivered(operationId: ByteArray, mediaContact: ByteArray?, mediaScope: ByteArray?): Boolean = false
++    fun retainedLocalMedia(namespace: org.ghost.sync.api.NamespaceId, ciphertext: ByteArray, localObjectId: ByteArray): Boolean = false
+ 
+     /** DR-04/ADR-69: unavailable stacks cannot activate introduction traffic. */
+     fun activateIntroTicket(ticketId: ByteArray, today: Int): Boolean = false
+@@ -121,9 +122,9 @@
+ 
+     override fun onMediaTrim() = runtime.onMediaTrim()
+ 
+-    override fun ownLocalScopes() = runtime.ownLocalScopes()
+-    override fun localScopes(contactId: ByteArray) = runtime.localScopes(contactId)
+-    override fun localPending(contactId: ByteArray, limit: Int) = runtime.localPending(contactId, limit)
++    override fun ownLocalScopes(includeMedia: Boolean) = runtime.ownLocalScopes(includeMedia)
++    override fun localScopes(contactId: ByteArray, includeMedia: Boolean) = runtime.localScopes(contactId, includeMedia)
++    override fun localPending(contactId: ByteArray, limit: Int, includeMedia: Boolean) = runtime.localPending(contactId, limit, includeMedia)
+     override fun localPendingScope(scope: ByteArray, limit: Int) = runtime.localPendingScope(scope, limit)
+     override fun depositLocal(namespace: org.ghost.sync.api.NamespaceId, ciphertext: ByteArray, expiryEpochSeconds: Long) =
+         runtime.depositLocal(namespace, ciphertext, expiryEpochSeconds)
+@@ -132,10 +133,14 @@
+         ciphertext: ByteArray,
+         expiryEpochSeconds: Long,
+         localObjectId: ByteArray,
+-    ) = runtime.depositLocalOutcome(namespace, ciphertext, expiryEpochSeconds, localObjectId)
++        direct: Boolean,
++    ) = runtime.depositLocalOutcome(namespace, ciphertext, expiryEpochSeconds, localObjectId, direct)
+     override fun depositGateway(namespace: org.ghost.sync.api.NamespaceId, ciphertext: ByteArray, expiryEpochSeconds: Long) =
+         runtime.depositGateway(namespace, ciphertext, expiryEpochSeconds)
+-    override fun markLocalDelivered(operationId: ByteArray) = runtime.markLocalDelivered(operationId)
++    override fun markLocalDelivered(operationId: ByteArray, mediaContact: ByteArray?, mediaScope: ByteArray?) =
++        runtime.markLocalDelivered(operationId, mediaContact, mediaScope)
++    override fun retainedLocalMedia(namespace: org.ghost.sync.api.NamespaceId, ciphertext: ByteArray, localObjectId: ByteArray) =
++        runtime.retainedLocalMedia(namespace, ciphertext, localObjectId)
+     override fun activateIntroTicket(ticketId: ByteArray, today: Int) = runtime.activateIntroTicket(ticketId, today)
+     override fun sendIntroRequest(requestId: ByteArray, today: Int) = runtime.sendIntroRequest(requestId, today)
+     override fun sendIntroAcceptance(requestId: ByteArray, today: Int) = runtime.sendIntroAcceptance(requestId, today)
+@@ -255,14 +260,14 @@
+     fun sendIntroAcceptance(requestId: ByteArray, today: Int): Boolean =
+         stack?.takeUnless { locked || wiped }?.sendIntroAcceptance(requestId, today) == true
+ 
+-    fun ownLocalScopes(): List<ByteArray> =
+-        stack?.takeUnless { locked || wiped }?.ownLocalScopes() ?: emptyList()
+-
+-    fun localScopes(contactId: ByteArray): List<ByteArray> =
+-        stack?.takeUnless { locked || wiped }?.localScopes(contactId) ?: emptyList()
+-
+-    fun localPending(contactId: ByteArray, limit: Int = 32): List<org.ghost.messaging.engine.LocalDmEnvelope> =
+-        stack?.takeUnless { locked || wiped }?.localPending(contactId, limit) ?: emptyList()
++    fun ownLocalScopes(includeMedia: Boolean = false): List<ByteArray> =
++        stack?.takeUnless { locked || wiped }?.ownLocalScopes(includeMedia) ?: emptyList()
++
++    fun localScopes(contactId: ByteArray, includeMedia: Boolean = false): List<ByteArray> =
++        stack?.takeUnless { locked || wiped }?.localScopes(contactId, includeMedia) ?: emptyList()
++
++    fun localPending(contactId: ByteArray, limit: Int = 32, includeMedia: Boolean = false): List<org.ghost.messaging.engine.LocalDmEnvelope> =
++        stack?.takeUnless { locked || wiped }?.localPending(contactId, limit, includeMedia) ?: emptyList()
+ 
+     fun localPendingScope(scope: ByteArray, limit: Int = 32): List<org.ghost.messaging.engine.LocalDmEnvelope> =
+         stack?.takeUnless { locked || wiped }?.localPendingScope(scope, limit) ?: emptyList()
+@@ -275,9 +280,10 @@
+         ciphertext: ByteArray,
+         expiryEpochSeconds: Long,
+         localObjectId: ByteArray,
++        direct: Boolean = false,
+     ): org.ghost.sync.api.LocalDepositOutcome =
+         stack?.takeUnless { locked || wiped }
+-            ?.depositLocalOutcome(namespace, ciphertext, expiryEpochSeconds, localObjectId)
++            ?.depositLocalOutcome(namespace, ciphertext, expiryEpochSeconds, localObjectId, direct)
+             ?: org.ghost.sync.api.LocalDepositOutcome.REFUSED
+ 
+     fun depositGateway(namespace: org.ghost.sync.api.NamespaceId, ciphertext: ByteArray, expiryEpochSeconds: Long): Boolean =
+@@ -286,8 +292,11 @@
+     /** Fast caller-side predicate for ACK emission; the mesh service rechecks it around sign/send. */
+     fun localMeshAckAllowed(): Boolean = stack != null && !locked && !wiped
+ 
+-    fun markLocalDelivered(operationId: ByteArray): Boolean =
+-        stack?.takeUnless { locked || wiped }?.markLocalDelivered(operationId) == true
++    fun markLocalDelivered(operationId: ByteArray, mediaContact: ByteArray?, mediaScope: ByteArray?): Boolean =
++        stack?.takeUnless { locked || wiped }?.markLocalDelivered(operationId, mediaContact, mediaScope) == true
++
++    fun retainedLocalMedia(namespace: org.ghost.sync.api.NamespaceId, ciphertext: ByteArray, localObjectId: ByteArray): Boolean =
++        stack?.takeUnless { locked || wiped }?.retainedLocalMedia(namespace, ciphertext, localObjectId) == true
+ 
+     /** What every context open asks on the actor, in the turn that would open it. */
+     private fun contextWanted(): Boolean = !locked && !wiped
+diff --git a/ghost/android/app/src/main/kotlin/org/ghost/app/ui/AppNav.kt b/ghost/android/app/src/main/kotlin/org/ghost/app/ui/AppNav.kt
+--- a/ghost/android/app/src/main/kotlin/org/ghost/app/ui/AppNav.kt
++++ b/ghost/android/app/src/main/kotlin/org/ghost/app/ui/AppNav.kt
+@@ -2,6 +2,7 @@
+ 
+ import androidx.activity.compose.rememberLauncherForActivityResult
+ import androidx.activity.result.contract.ActivityResultContracts
++import androidx.lifecycle.withResumed
+ import androidx.compose.foundation.layout.Arrangement
+ import androidx.compose.foundation.layout.Column
+ import androidx.compose.foundation.layout.fillMaxSize
+@@ -1096,23 +1097,51 @@
+ 
+     val activity = lifecycleOwner
+         ?: androidx.compose.ui.platform.LocalContext.current as? org.ghost.app.MainActivity
++    val resultOwner = androidx.activity.compose.LocalActivityResultRegistryOwner.current
++    val pickerHost = activity ?: resultOwner as? androidx.lifecycle.LifecycleOwner
++    val pickerScope = rememberCoroutineScope()
++    var pickerGeneration by remember(contactId) { mutableStateOf(0L) }
++    var pickerPending by remember(contactId) { mutableStateOf(false) }
++    DisposableEffect(contactId) {
++        val listener = object : ContentLock.Listener {
++            override fun onWindowHidden() = Unit
++            override fun onContentLock() {
++                pickerGeneration++
++                pickerPending = false
++            }
++        }
++        ContentLock.register(listener)
++        onDispose {
++            ContentLock.unregister(listener)
++            pickerPending = false
++        }
++    }
++    val pickerAttempt = pickerGeneration
++    // Keep only the in-memory request while Android covers the conversation. The view and its
++    // decrypted contents still clear on every hide. A full session lock invalidates the request.
++    val mediaPicker = androidx.compose.runtime.key(contactId, pickerAttempt) {
++        rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
++            if (pickerPending && pickerAttempt == pickerGeneration) {
++                pickerPending = false
++                val uri = result.data?.data
++                pickerScope.launch {
++                    if (pickerHost != null) pickerHost.lifecycle.withResumed { Unit }
++                    if (pickerAttempt != pickerGeneration || pickerPending ||
++                        backStack.current != Route.Conversation(contactId) ||
++                        (pickerHost is org.ghost.app.MainActivity && SessionLock.locked)
++                    ) return@launch
++                    pickerGeneration++
++                    if (result.resultCode != android.app.Activity.RESULT_OK || uri?.scheme != "content") return@launch
++                    val current = generation
++                    gateways.media().sendMedia(contactId, uri.toString())
++                    val loaded = gateways.dm().conversation(contactId)
++                    if (current == generation && backStack.current == Route.Conversation(contactId)) view = loaded
++                }
++            }
++        }
++    }
+     ContentResumeHost(activity, ::clearContent) {
+         val contentGeneration = generation
+-        // Each generation has its own registry key and callback; an old URI cannot consume a new Attach request.
+-        val mediaPicker = androidx.compose.runtime.key(contentGeneration) {
+-            rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+-                val uri = result.data?.data
+-                if (contentGeneration == generation && uri != null) {
+-                    appScope.launch {
+-                        if (contentGeneration != generation) return@launch
+-                        gateways.media().sendMedia(contactId, uri.toString())
+-                        if (contentGeneration != generation) return@launch
+-                        val loaded = gateways.dm().conversation(contactId)
+-                        if (contentGeneration == generation) view = loaded
+-                    }
+-                }
+-            }
+-        }
+         LaunchedEffect(contactId) {
+             val mine = contentGeneration
+             if (!markOnScreen(mine) || mine != generation) return@LaunchedEffect
+@@ -1173,8 +1202,14 @@
+                     }
+                 },
+                 onAttach = {
+-                    if (contentGeneration == generation) {
+-                        mediaPicker.launch(org.ghost.ui.platform.SystemIntents.pickMedia())
++                    if (contentGeneration == generation && !pickerPending && pickerAttempt == pickerGeneration) {
++                        pickerPending = true
++                        try {
++                            mediaPicker.launch(org.ghost.ui.platform.SystemIntents.pickMedia())
++                        } catch (_: android.content.ActivityNotFoundException) {
++                            pickerPending = false
++                            pickerGeneration++
++                        }
+                     }
+                 },
+                 onSafetyNumber = {
+diff --git a/ghost/android/app/src/main/kotlin/org/ghost/app/ui/ContentLock.kt b/ghost/android/app/src/main/kotlin/org/ghost/app/ui/ContentLock.kt
+--- a/ghost/android/app/src/main/kotlin/org/ghost/app/ui/ContentLock.kt
++++ b/ghost/android/app/src/main/kotlin/org/ghost/app/ui/ContentLock.kt
+@@ -14,6 +14,8 @@
+     interface Listener {
+         /** Drop all content state; re-query on the next show. */
+         fun onContentLock()
++
++        fun onWindowHidden() = onContentLock()
+     }
+ 
+     @Synchronized
+@@ -26,7 +28,13 @@
+         listeners.remove(listener)
+     }
+ 
+-    /** Runs every registered listener's hide duties; called only from MainActivity.onStop. */
++    /** A window hide clears view content while allowing the active system picker to finish. */
++    @Synchronized
++    fun hideContent() {
++        for (l in listeners.toList()) l.onWindowHidden()
++    }
++
++    /** A session lock also invalidates pending requests to external activities. */
+     @Synchronized
+     fun lockContent() {
+         for (l in listeners.toList()) l.onContentLock()
+diff --git a/ghost/android/app/src/main/kotlin/org/ghost/app/ui/SecureMediaViewer.kt b/ghost/android/app/src/main/kotlin/org/ghost/app/ui/SecureMediaViewer.kt
+--- a/ghost/android/app/src/main/kotlin/org/ghost/app/ui/SecureMediaViewer.kt
++++ b/ghost/android/app/src/main/kotlin/org/ghost/app/ui/SecureMediaViewer.kt
+@@ -26,6 +26,9 @@
+ import androidx.compose.ui.res.stringResource
+ import androidx.compose.ui.viewinterop.AndroidView
+ import androidx.media3.common.util.UnstableApi
++import kotlinx.coroutines.NonCancellable
++import kotlinx.coroutines.isActive
++import kotlinx.coroutines.withContext
+ import org.ghost.media.play.GhostPlayer
+ import org.ghost.media.store.MediaKind
+ import org.ghost.media.store.MediaLimits
+@@ -49,24 +52,51 @@
+ @Composable
+ private fun ImageViewer(handle: MediaHandle, modifier: Modifier = Modifier) {
+     val context = LocalContext.current
+-    val bitmap = remember(handle) { decodeImage(context, handle) }
+-    DisposableEffect(bitmap) {
+-        onDispose {
+-            if (bitmap != null && !bitmap.isRecycled) {
+-                bitmap.eraseColor(0)
+-                bitmap.recycle()
++    var bitmap by remember(handle) { mutableStateOf<Bitmap?>(null) }
++    var loaded by remember(handle) { mutableStateOf(false) }
++    LaunchedEffect(handle) {
++        var decoded: Bitmap? = null
++        try {
++            // MediaSandbox blocks for the isolated process and the copy below allocates up to
++            // 16 MiB. Keep both out of composition and finish their plaintext cleanup even if
++            // this screen is removed while the sandbox is answering.
++            decoded = withContext(GhostUiIo.dispatcher + NonCancellable) {
++                decodeImage(context.applicationContext, handle)
+             }
++            if (!isActive) return@LaunchedEffect
++            bitmap = decoded
++            decoded = null // ownership transferred to Compose state
++            loaded = true
++        } finally {
++            decoded?.let(::destroyBitmap)
+         }
+     }
+-    if (bitmap == null) {
++    val current = bitmap
++    DisposableEffect(current) {
++        onDispose {
++            current?.let(::destroyBitmap)
++        }
++    }
++    if (!loaded) {
++        androidx.compose.foundation.layout.Box(modifier.fillMaxWidth(), contentAlignment = androidx.compose.ui.Alignment.Center) {
++            androidx.compose.material3.CircularProgressIndicator()
++        }
++    } else if (current == null) {
+         Text(text = stringResource(org.ghost.ui.R.string.media_unavailable), modifier = modifier)
+     } else {
+         Image(
+-            bitmap = bitmap.asImageBitmap(),
++            bitmap = current.asImageBitmap(),
+             contentDescription = stringResource(org.ghost.ui.R.string.media_open),
+             contentScale = ContentScale.Fit,
+             modifier = modifier.fillMaxWidth(),
+         )
++    }
++}
++
++private fun destroyBitmap(bitmap: Bitmap) {
++    if (!bitmap.isRecycled) {
++        bitmap.eraseColor(0)
++        bitmap.recycle()
+     }
+ }
+ 
+@@ -131,10 +161,12 @@
+             try {
+                 for (i in 0 until count) {
+                     val at = i * 4
+-                    pixels[i] = (decoded.bytes[at + 3].toInt() and 0xff shl 24) or
+-                        (decoded.bytes[at].toInt() and 0xff) or
+-                        (decoded.bytes[at + 1].toInt() and 0xff shl 8) or
+-                        (decoded.bytes[at + 2].toInt() and 0xff shl 16)
++                    pixels[i] = android.graphics.Color.argb(
++                        decoded.bytes[at + 3].toInt() and 0xff,
++                        decoded.bytes[at].toInt() and 0xff,
++                        decoded.bytes[at + 1].toInt() and 0xff,
++                        decoded.bytes[at + 2].toInt() and 0xff,
++                    )
+                 }
+                 Bitmap.createBitmap(decoded.width, decoded.height, Bitmap.Config.ARGB_8888).apply {
+                     setPixels(pixels, 0, decoded.width, 0, 0, decoded.width, decoded.height)
+diff --git a/ghost/android/app/src/lab/kotlin/org/ghost/app/LocalMeshService.kt b/ghost/android/app/src/lab/kotlin/org/ghost/app/LocalMeshService.kt
+--- a/ghost/android/app/src/lab/kotlin/org/ghost/app/LocalMeshService.kt
++++ b/ghost/android/app/src/lab/kotlin/org/ghost/app/LocalMeshService.kt
+@@ -389,8 +389,9 @@
+         try {
+             val sql = database() ?: return
+             val directGrant = book.grant(sql, own.public.deviceId, peer.deviceId, now())
++            val includeMedia = directGrant?.operation == MeshGrantData.Operation.COMMUNICATE && directGrant.scope.size == 3
+             while (live.get() === session && state == State.CONNECTED) {
+-                messaging.localPending(contactId).forEach { envelope ->
++                messaging.localPending(contactId, includeMedia = includeMedia).forEach { envelope ->
+                     val grant = directGrant ?: return@forEach
+                     if (live.get() !== session || !grant.permits(envelope.namespace.toByteArray())) return@forEach
+                     val expiry = minOf(envelope.expiryEpochSeconds, grant.expiry)
+@@ -485,7 +486,7 @@
+                 if (frame.type == MeshFrame.Type.GRANT_REVOKE) receiveGrantRevocation(frame, session, own, peer, sql)
+                 if (frame.type == MeshFrame.Type.CALL_SIGNAL) call?.onFrame(frame)
+                 if (frame.type == MeshFrame.Type.CUSTODY_ACK) receiveCustodyAck(frame, own, peer)
+-                if (frame.type == MeshFrame.Type.DELIVERY_ACK) receiveDeliveryAck(frame, own, peer)
++                if (frame.type == MeshFrame.Type.DELIVERY_ACK) receiveDeliveryAck(frame, contactId, own, peer)
+             }
+         } catch (e: Exception) {
+             // Loss of the authenticated path is terminal; no interface migration or reconnect occurs.
+@@ -546,6 +547,10 @@
+             !grant.recipientDevice.contentEquals(own.public.deviceId)
+         ) return
+         val session = live.get() ?: return
++        val ownScopes = messaging.ownLocalScopes(includeMedia = true)
++        val ownMedia = ownScopes.getOrNull(2)
++        val isMedia = ownMedia != null && ownMedia.contentEquals(opened.recipientScope)
++        if (isMedia && grant.operation != MeshGrantData.Operation.COMMUNICATE) return
+         if (grant.operation == MeshGrantData.Operation.GATEWAY) {
+             val policy = store.policy(sql)
+             if (policy.mode != MeshPolicy.Mode.HYBRID || !policy.gateway || !policy.clockTrusted ||
+@@ -627,13 +632,17 @@
+                 deposit = {
+                     messaging.depositLocalOutcome(
+                         NamespaceId(opened.recipientScope), opened.ciphertext, opened.innerExpiry, opened.innerId,
++                        direct = grant.operation == MeshGrantData.Operation.COMMUNICATE,
+                     )
+                 },
+                 guard = ackGuard,
+                 prevalid = { commonAckValid(session, sql, grant, opened.recipientScope, opened.innerExpiry) },
+                 valid = {
+                     commonAckValid(session, sql, grant, opened.recipientScope, opened.innerExpiry) &&
+-                        store.deliveryAdmissionCurrent(sql, opened.recipientScope, opened.ciphertext, opened.innerId)
++                        (store.deliveryAdmissionCurrent(sql, opened.recipientScope, opened.ciphertext, opened.innerId) ||
++                            (isMedia && messaging.retainedLocalMedia(
++                                NamespaceId(opened.recipientScope), opened.ciphertext, opened.innerId,
++                            )))
+                 },
+                 sign = {
+                     // The same outer is the same received attempt; a new outer gets the next durable counter.
+@@ -668,7 +677,7 @@
+         store.recordTransferCustody(sql, receipt, peer.deviceId)
+     }
+ 
+-    private fun receiveDeliveryAck(frame: MeshFrame, own: MeshOwnDevice, peer: MeshDevice) {
++    private fun receiveDeliveryAck(frame: MeshFrame, contactId: ByteArray, own: MeshOwnDevice, peer: MeshDevice) {
+         val ack = DeliveryAckWire.parse(frame.payload)
+         val session = live.get() ?: return
+         val sql = database() ?: return
+@@ -697,7 +706,12 @@
+         if (acceptance == org.ghost.mesh.store.MeshStore.DeliveryAcceptance.REFUSED) return
+         // ALREADY_ACCEPTED retries the idempotent presentation after a prior mark failure; old ACKs stay refused.
+         pendingDeliveries.remove(key)
+-        messaging.markLocalDelivered(ack.innerId)
++        val direct = book.grant(sql, ack.grantId, now())
++        val mediaScope = messaging.localScopes(contactId, includeMedia = true).getOrNull(2)
++        val authorizedMedia = mediaScope?.takeIf { direct?.operation == MeshGrantData.Operation.COMMUNICATE &&
++            direct.issuerDevice.contentEquals(own.public.deviceId) && direct.recipientDevice.contentEquals(peer.deviceId) &&
++            direct.permits(it) }
++        messaging.markLocalDelivered(ack.innerId, contactId.takeIf { authorizedMedia != null }, authorizedMedia)
+     }
+ 
+     fun startCall(): Boolean {
+diff --git a/ghost/android/app/src/lab/kotlin/org/ghost/app/MeshDeviceBook.kt b/ghost/android/app/src/lab/kotlin/org/ghost/app/MeshDeviceBook.kt
+--- a/ghost/android/app/src/lab/kotlin/org/ghost/app/MeshDeviceBook.kt
++++ b/ghost/android/app/src/lab/kotlin/org/ghost/app/MeshDeviceBook.kt
+@@ -77,7 +77,7 @@
+         val own = own(contactId) ?: return null
+         try {
+             val peer = peer(contactId) ?: return null
+-            val scopes = destinationScopes ?: messaging.localScopes(contactId)
++            val scopes = destinationScopes ?: messaging.localScopes(contactId, includeMedia = operation == MeshGrantData.Operation.COMMUNICATE)
+             if (scopes.isEmpty() || scopes.size > 16 || scopes.any { it.size != 32 }) return null
+             val id = ByteArray(16).also(random::nextBytes)
+             val nonce = ByteArray(16).also(random::nextBytes)
+@@ -108,16 +108,17 @@
+         val own = own(contactId) ?: return false
+         try {
+             val grant = encoded?.let(MeshGrantData::parse)
+-            val ownScopes = if (grant == null) emptyList() else messaging.ownLocalScopes()
+             if (grant != null) {
+                 val same = grant.issuer.contentEquals(peer.rolePublic) &&
+                     grant.recipient.contentEquals(own.public.rolePublic) &&
+                     grant.issuerDevice.contentEquals(peer.deviceId) &&
+                     grant.recipientDevice.contentEquals(own.public.deviceId)
+                 val scopeAllowed = when (grant.operation) {
+-                    MeshGrantData.Operation.COMMUNICATE -> grant.hopLimit == 0 &&
+-                        ownScopes.size == 2 && grant.scope.size == 2 &&
+-                        grant.scope.zip(sortedScopes(ownScopes)).all { (a, b) -> a.contentEquals(b) }
++                    MeshGrantData.Operation.COMMUNICATE -> {
++                        val ownScopes = messaging.ownLocalScopes(includeMedia = grant.scope.size == 3)
++                        grant.hopLimit == 0 && ownScopes.size in 2..3 && grant.scope.size == ownScopes.size &&
++                            grant.scope.zip(sortedScopes(ownScopes)).all { (a, b) -> a.contentEquals(b) }
++                    }
+                     MeshGrantData.Operation.FORWARD -> grant.hopLimit in 1..3 && grant.scope.isNotEmpty()
+                     MeshGrantData.Operation.GATEWAY -> grant.hopLimit == 0 && grant.scope.isNotEmpty()
+                 }
+diff --git a/ghost/android/app/src/test/kotlin/org/ghost/app/LocalMeshCopySourceTest.kt b/ghost/android/app/src/test/kotlin/org/ghost/app/LocalMeshCopySourceTest.kt
+--- a/ghost/android/app/src/test/kotlin/org/ghost/app/LocalMeshCopySourceTest.kt
++++ b/ghost/android/app/src/test/kotlin/org/ghost/app/LocalMeshCopySourceTest.kt
+@@ -34,7 +34,7 @@
+             sending.contains("store.registerDeliveryAttempt(") || sending.contains("store.beginTransfer(")
+         ) return false
+ 
+-        val direct = sending.substringAfter("messaging.localPending(contactId)", "")
++        val direct = sending.substringAfter("messaging.localPending(contactId,", "")
+             .substringBefore("store.due(", "")
+         val intermediary = sending.substringAfter("store.due(", "")
+             .substringBefore("sendOriginForwarding(session", "")
+diff --git a/ghost/android/app/src/test/kotlin/org/ghost/app/ui/ConversationRouteTest.kt b/ghost/android/app/src/test/kotlin/org/ghost/app/ui/ConversationRouteTest.kt
+--- a/ghost/android/app/src/test/kotlin/org/ghost/app/ui/ConversationRouteTest.kt
++++ b/ghost/android/app/src/test/kotlin/org/ghost/app/ui/ConversationRouteTest.kt
+@@ -42,8 +42,10 @@
+ import org.junit.Test
+ import org.junit.runner.RunWith
+ import org.robolectric.RobolectricTestRunner
++import org.robolectric.annotation.Config
+ 
+ @RunWith(RobolectricTestRunner::class)
++@Config(sdk = [35])
+ class ConversationRouteTest {
+     @get:Rule
+     val compose = createComposeRule()
+@@ -54,23 +56,22 @@
+     }
+ 
+     private class Results : ActivityResultRegistryOwner {
++        val keys = mutableListOf<Int>()
+         val registry = object : ActivityResultRegistry() {
+-            val keys = mutableListOf<String>()
+-
+             override fun <I, O> onLaunch(
+-                key: String,
++                requestCode: Int,
+                 contract: ActivityResultContract<I, O>,
+                 input: I,
+                 options: ActivityOptionsCompat?,
+             ) {
+-                keys += key
++                keys += requestCode
+             }
+         }
+         override val activityResultRegistry: ActivityResultRegistry get() = registry
+ 
+         fun complete(index: Int, uri: String) {
+             registry.dispatchResult(
+-                registry.keys[index],
++                keys[index],
+                 Activity.RESULT_OK,
+                 Intent().setData(Uri.parse(uri)),
+             )
+@@ -315,6 +316,28 @@
+     }
+ 
+     @Test
++    fun documentPickerResultWaitsForResumeAfterTheWindowHides() {
++        val dm = FakeDm()
++        val media = FakeMedia()
++        val owner = Owner()
++        val results = Results()
++        showConversation(dm, media = media, owner = owner, results = results)
++        compose.waitUntil(5_000) { dm.conversationReads == 1 }
++        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
++        compose.onNodeWithText(context.getString(org.ghost.ui.R.string.media_attach)).performClick()
++        compose.runOnIdle {
++            ContentLock.hideContent()
++            owner.registry.currentState = Lifecycle.State.CREATED
++            results.complete(0, "content://picked/photo")
++        }
++        compose.waitForIdle()
++        assertEquals(0, media.sends.size)
++        resume(owner)
++        compose.waitUntil(5_000) { media.sends.size == 1 }
++        assertEquals("$CONTACT_ID:content://picked/photo", media.sends.single())
++    }
++
++    @Test
+     fun lateMediaResultAfterHideAndANewAttachDoesNotSendOldUri() {
+         val dm = FakeDm()
+         val media = FakeMedia()
+@@ -327,11 +350,10 @@
+ 
+         compose.runOnIdle { ContentLock.lockContent() }
+         resume(owner)
+-        compose.waitUntil(5_000) { dm.conversationReads == 2 }
+         compose.onNodeWithText(context.getString(org.ghost.ui.R.string.media_attach)).performClick()
+         compose.runOnIdle {
+-            assertEquals(2, results.registry.keys.size)
+-            assertNotEquals(results.registry.keys[0], results.registry.keys[1])
++            assertEquals(2, results.keys.size)
++            assertNotEquals(results.keys[0], results.keys[1])
+             results.complete(0, "content://picked/stale")
+         }
+         compose.waitForIdle()
+diff --git a/ghost/android/media/src/main/kotlin/org/ghost/media/sandbox/MediaDecodeService.kt b/ghost/android/media/src/main/kotlin/org/ghost/media/sandbox/MediaDecodeService.kt
+--- a/ghost/android/media/src/main/kotlin/org/ghost/media/sandbox/MediaDecodeService.kt
++++ b/ghost/android/media/src/main/kotlin/org/ghost/media/sandbox/MediaDecodeService.kt
+@@ -170,7 +170,7 @@
+         }
+     }
+ 
+-    /** `DECODE_IMAGE`: canonical JPEG → ARGB_8888 pixels within the caller's bounds. */
++    /** `DECODE_IMAGE`: canonical JPEG → packed RGBA bytes within the caller's bounds. */
+     private fun decode(
+         input: SharedMemory,
+         inputLen: Int,
+@@ -196,18 +196,35 @@
+                 }
+                 decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
+             }
+-            val need = bmp.width * bmp.height * 4
+-            val outBuf = output.mapReadWrite()
+             try {
+-                require(need <= outBuf.capacity()) { "output region too small" }
+-                bmp.copyPixelsToBuffer(outBuf)
++                val need = bmp.width * bmp.height * 4
++                val outBuf = output.mapReadWrite()
++                try {
++                    require(need <= outBuf.capacity()) { "output region too small" }
++                    val row = IntArray(bmp.width)
++                    try {
++                        for (y in 0 until bmp.height) {
++                            bmp.getPixels(row, 0, bmp.width, 0, y, bmp.width, 1)
++                            for (argb in row) {
++                                outBuf.put((argb ushr 16).toByte())
++                                outBuf.put((argb ushr 8).toByte())
++                                outBuf.put(argb.toByte())
++                                outBuf.put((argb ushr 24).toByte())
++                            }
++                        }
++                    } finally {
++                        row.fill(0)
++                    }
++                } finally {
++                    SharedMemory.unmap(outBuf)
++                }
++                reply.writeInt(0)
++                reply.writeInt(need)
++                reply.writeInt(bmp.width)
++                reply.writeInt(bmp.height)
+             } finally {
+-                SharedMemory.unmap(outBuf)
+-            }
+-            reply.writeInt(0)
+-            reply.writeInt(bmp.width)
+-            reply.writeInt(bmp.height)
+-            erase(bmp)
++                erase(bmp)
++            }
+         } finally {
+             SharedMemory.unmap(inBuf)
+             input.close()
+diff --git a/ghost/android/media/src/main/kotlin/org/ghost/media/store/MediaStoreSupport.kt b/ghost/android/media/src/main/kotlin/org/ghost/media/store/MediaStoreSupport.kt
+--- a/ghost/android/media/src/main/kotlin/org/ghost/media/store/MediaStoreSupport.kt
++++ b/ghost/android/media/src/main/kotlin/org/ghost/media/store/MediaStoreSupport.kt
+@@ -39,8 +39,8 @@
+     /** The relay blob size of every media blob and the size of every ciphertext file (the 64 KiB bucket, §3.1). */
+     const val FRAGMENT_BYTES: Int = 65_536
+ 
+-    /** The plaintext of one chunk: four fragments minus one 16-byte tag each (§3.1 `CHUNK_PT`). */
+-    const val CHUNK_PLAINTEXT: Int = 4 * FRAGMENT_BYTES - 4 * 16
++    /** One authenticated chunk spans four relay fragments and has one Poly1305 tag. */
++    const val CHUNK_PLAINTEXT: Int = 4 * FRAGMENT_BYTES - 16
+ 
+     /** The fragment counts `F` of the eleven size classes; `class_code` is the index (§3.1). An object has `F + 1` blobs. */
+     val CLASSES: IntArray = intArrayOf(16, 24, 36, 56, 84, 128, 192, 288, 432, 648, 804)
+diff --git a/ghost/android/media/src/main/kotlin/org/ghost/media/play/ChunkCursor.kt b/ghost/android/media/src/main/kotlin/org/ghost/media/play/ChunkCursor.kt
+--- a/ghost/android/media/src/main/kotlin/org/ghost/media/play/ChunkCursor.kt
++++ b/ghost/android/media/src/main/kotlin/org/ghost/media/play/ChunkCursor.kt
+@@ -1,6 +1,7 @@
+ package org.ghost.media.play
+ 
+ import java.io.IOException
++import org.ghost.media.store.MediaLimits.CHUNK_PLAINTEXT
+ 
+ /**
+  * The position-to-chunk mapping behind [GhostMediaDataSource] (Phase 11 design §10.2, slice
+@@ -60,6 +61,7 @@
+         }
+         val within = (position % CHUNK_PLAINTEXT).toInt()
+         val available = chunk.size - within
++        if (available <= 0) throw MediaPlayException.Defect("chunk does not contain requested position")
+         val toCopy = minOf(length, available, (contentLength - position).toInt())
+         System.arraycopy(chunk, within, buffer, offset, toCopy)
+         position += toCopy
+@@ -90,9 +92,6 @@
+     }
+ 
+     private companion object {
+-        /** [org.ghost.media.store.MediaLimits.CHUNK_PLAINTEXT]: the plaintext served per chunk. */
+-        const val CHUNK_PLAINTEXT: Int = 4 * 65_536 - 4 * 16
+-
+         /** `C.RESULT_END_OF_INPUT`. */
+         const val EOF: Int = -1
+     }
+diff --git a/ghost/android/media/src/test/kotlin/org/ghost/media/play/ChunkCursorTest.kt b/ghost/android/media/src/test/kotlin/org/ghost/media/play/ChunkCursorTest.kt
+--- a/ghost/android/media/src/test/kotlin/org/ghost/media/play/ChunkCursorTest.kt
++++ b/ghost/android/media/src/test/kotlin/org/ghost/media/play/ChunkCursorTest.kt
+@@ -206,7 +206,7 @@
+     }
+ 
+     private companion object {
+-        /** [org.ghost.media.store.MediaLimits.CHUNK_PLAINTEXT]. */
+-        const val CHUNK: Int = 4 * 65_536 - 4 * 16
++        /** The wire-format plaintext size in the native media crate, independent of the cursor. */
++        const val CHUNK: Int = 262_128
+     }
+ }
+diff --git a/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/ContactMaterial.kt b/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/ContactMaterial.kt
+--- a/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/ContactMaterial.kt
++++ b/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/ContactMaterial.kt
+@@ -51,14 +51,14 @@
+     fun namespaces(card: ByteArray): Namespaces? {
+         val derived = fromCard(card, ANY_SLOT) ?: return null
+         return try {
+-            Namespaces(derived.inboxNamespace, derived.bundleNamespace)
++            Namespaces(derived.inboxNamespace, derived.bundleNamespace, derived.mediaNamespace)
+         } finally {
+             derived.clearSecrets()
+         }
+     }
+ 
+-    /** A contact's two namespaces (§5.1). */
+-    class Namespaces(val inbox: ByteArray, val bundle: ByteArray) {
++    /** A contact's DM, prekey and media namespaces. */
++    class Namespaces(val inbox: ByteArray, val bundle: ByteArray, val media: ByteArray) {
+         override fun toString(): String = "Namespaces(redacted)"
+     }
+ 
+diff --git a/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/DmActor.kt b/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/DmActor.kt
+--- a/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/DmActor.kt
++++ b/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/DmActor.kt
+@@ -536,10 +536,6 @@
+         outcomeStep.run()
+         // Phase 11 §13.5's `MEDIA-OUTCOME`/`MEDIA-FEED`: after F9's OUTCOME released the ops.
+         media?.runOutcomesAndFeed()
+-        // Phase 11 §13.5's recipient half (slice S6): `MEDIA-INGEST` claims what Phase 7 fetched
+-        // into M_0, `MEDIA-BIND` meets manifests and descriptors, `MEDIA-VERIFY` validates
+-        // complete objects — every pass, after the outbox steps they read nothing of.
+-        media?.runIngestBindVerify()
+         claimBundles()
+         // §22.8.1 rule 3: HELD runs **before** the peek and the RECV claims. Rule 2 makes either
+         // order correct — a session a RECV pass created first is matched by `session_id` and
+@@ -576,6 +572,9 @@
+             media?.runGc()
+         }
+         consumeInbox(deadlineMonotonicMillis)
++        // RECV can supply the descriptor after every fragment is already present. Bind and
++        // verify after RECV so that this last arrival does not require another sync event.
++        if (!outOfTime(deadlineMonotonicMillis)) media?.runIngestBindVerify()
+         if (timeTriggered) {
+             val now = clock.nowEpochSeconds()
+             introRelay?.queueConfirmed(DmTime.day(now).toInt(), now)
+diff --git a/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/MediaSteps.kt b/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/MediaSteps.kt
+--- a/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/MediaSteps.kt
++++ b/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/MediaSteps.kt
+@@ -573,6 +573,41 @@
+         for (outcome in sync.outbox.outcomes(Consumer.MEDIA, OUTCOME_BATCH)) {
+             if (applyOne(outcome, self, ready)) released += 1
+         }
++        sendReadyDescriptors(self, ready)
++        return released
++    }
++
++    /**
++     * The verified destination durably accepted this exact encrypted fragment over a direct link.
++     * This settles the fragment without changing the state of any remote relay delivery.
++     */
++    fun localDelivery(contactId: ByteArray, namespace: ByteArray, operationId: ByteArray): Boolean {
++        val self = contexts.get() ?: return false
++        val nowE = expiry.nowSeconds()
++        val ready = ArrayList<List<Any>>()
++        val accepted = database.transaction { tx ->
++            if (contacts.contact(tx.sql, contactId)?.trust != ContactStore.Trust.VERIFIED) return@transaction false
++            val op = mediaFragments.op(tx.sql, operationId, nowE) ?: return@transaction false
++            val obj = objects.byId(tx.sql, op.objectId, nowE) ?: return@transaction false
++            val upload = objects.upload(tx.sql, op.objectId, nowE) ?: return@transaction false
++            if (!obj.destId.contentEquals(contactId) || !upload.namespaceId.contentEquals(namespace) ||
++                obj.role != MediaRole.OUT || obj.messageId == null ||
++                obj.state != ObjectState.UPLOADING || upload.retryGen != op.retryGen ||
++                nowE >= upload.deadlineHour || mediaFragments.uploadStateOf(tx.sql, op.objectId, op.ordinal) != UploadState.OPEN
++            ) return@transaction false
++
++            settle(tx, op, UploadState.SENT, self, contactId, ready, nowE)
++            // Cancel relay work only if no network attempt may have left a copy. Sync continues to
++            // reconcile any attempted relay copies and the outcomes are released normally.
++            sync.outbox.cancel(tx, org.ghost.sync.api.OperationId(operationId))
++            true
++        }
++        sendReadyDescriptors(self, ready)
++        if (accepted) feed()
++        return accepted
++    }
++
++    private fun sendReadyDescriptors(self: SelfContext?, ready: List<List<Any>>) {
+         for (item in ready) {
+             // F-S5-17: any flush failure (a transient, a closed context, a missing session) queues
+             // the pending send — the pending machinery drains it at a later pass; a crash between
+@@ -586,7 +621,6 @@
+                 mediaKeyEnv = item[4] as ByteArray,
+             )
+         }
+-        return released
+     }
+ 
+     /**
+@@ -675,6 +709,10 @@
+                 ?: return@transaction true // the message was deleted: the release stands, counted.
+             val upload = objects.upload(tx.sql, op.objectId, nowE) ?: return@transaction true
+             val contactId = objects.byId(tx.sql, op.objectId, nowE)?.destId ?: return@transaction true
++            // Another retry or a durable direct acknowledgement may already have settled this ordinal.
++            if (op.retryGen != upload.retryGen ||
++                mediaFragments.uploadStateOf(tx.sql, op.objectId, op.ordinal) != UploadState.OPEN
++            ) return@transaction true
+             when (outcome.outcome) {
+                 Outcome.SENT -> settle(tx, op, UploadState.SENT, self, contactId, ready, nowE)
+                 Outcome.DEGRADED -> settle(tx, op, UploadState.DEGRADED, self, contactId, ready, nowE)
+diff --git a/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/MessagingRuntime.kt b/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/MessagingRuntime.kt
+--- a/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/MessagingRuntime.kt
++++ b/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/MessagingRuntime.kt
+@@ -77,7 +77,7 @@
+     checkpoint: DmCheckpoint,
+     media: MediaPort = MediaPort.NONE,
+     /** The sender pipeline's device ports (Phase 11, slice S5); null where media is not wired. */
+-    mediaPipeline: MediaPipelinePorts? = null,
++    private val mediaPipeline: MediaPipelinePorts? = null,
+     /** The channel engine's own ports (Phase 10, slice S4); null builds the DM stack alone, as every Phase 9 caller does. */
+     channelPorts: ChannelPorts? = null,
+ ) : AutoCloseable {
+@@ -472,19 +472,23 @@
+     }
+ 
+     /** Own inbox/prekey selectors used to validate a grant received from a verified device. */
+-    fun ownLocalScopes(): List<ByteArray> = actor.call {
+-        contexts.get()?.let { listOf(it.inboxNamespace, it.card.bundleNamespace) } ?: emptyList()
+-    }
+-
+-    /** The peer inbox and prekey namespace used as scoped selectors in a directional MESH grant. */
+-    fun localScopes(contactId: ByteArray): List<ByteArray> {
++    fun ownLocalScopes(includeMedia: Boolean = false): List<ByteArray> = actor.call {
++        val own = contexts.get() ?: return@call emptyList()
++        listOf(own.inboxNamespace, own.card.bundleNamespace) +
++            if (includeMedia) listOf(own.card.mediaNamespace) else emptyList()
++    }
++
++    /** Scoped selectors in a directional MESH grant. Media is available only for direct delivery. */
++    fun localScopes(contactId: ByteArray, includeMedia: Boolean = false): List<ByteArray> {
+         require(contactId.size == 16)
+         return actor.call {
+             database.transaction { tx ->
+                 val contact = ContactStore().contact(tx.sql, contactId) ?: return@transaction emptyList()
+                 if (contact.trust != ContactStore.Trust.VERIFIED) return@transaction emptyList()
+                 val card = material.card(contact) ?: return@transaction emptyList()
+-                material.namespaces(card)?.let { listOf(it.inbox, it.bundle) } ?: emptyList()
++                val namespaces = material.namespaces(card) ?: return@transaction emptyList()
++                listOf(namespaces.inbox, namespaces.bundle) +
++                    if (includeMedia) listOf(namespaces.media) else emptyList()
+             }
+         }
+     }
+@@ -493,7 +497,7 @@
+      * Selects only committed ciphertext of one independently verified contact, including the prekey
+      * bundles needed to establish DM locally. No plaintext, relay credential or session key crosses.
+      */
+-    fun localPending(contactId: ByteArray, limit: Int = 32): List<LocalDmEnvelope> {
++    fun localPending(contactId: ByteArray, limit: Int = 32, includeMedia: Boolean = false): List<LocalDmEnvelope> {
+         require(contactId.size == 16 && limit in 1..64)
+         return actor.call {
+             database.transaction { tx ->
+@@ -505,9 +509,16 @@
+                 val out = ArrayList<LocalDmEnvelope>()
+                 tx.sql.query("SELECT o.operation_id, o.namespace_id, o.ciphertext, o.ttl_seconds, o.deadline_hour " +
+                     "FROM outbox_op o WHERE o.outcome = 'pending' AND o.released = 0 AND o.ciphertext IS NOT NULL " +
+-                    "AND (o.namespace_id = ?1 OR o.namespace_id = ?2) AND o.not_before_minute <= ?3 " +
++                    "AND (o.namespace_id = ?1 OR o.namespace_id = ?2 OR (o.namespace_id = ?5 AND EXISTS (" +
++                    "SELECT 1 FROM media_outbound_op m JOIN media_object a ON a.object_id = m.object_id " +
++                    "JOIN media_upload u ON u.object_id = a.object_id " +
++                    "JOIN media_fragment f ON f.object_id = m.object_id AND f.ordinal = m.ordinal " +
++                    "WHERE m.operation_id = o.operation_id AND u.retry_gen = m.retry_gen " +
++                    "AND a.dest_id = ?6 AND a.role = 'out' AND a.state = 'uploading' " +
++                    "AND a.message_id IS NOT NULL AND u.namespace_id = o.namespace_id AND f.upload_state = 'open'))) " +
++                    "AND o.not_before_minute <= ?3 " +
+                     "AND (o.deadline_hour IS NULL OR o.deadline_hour > ?3) ORDER BY o.not_before_minute, o.operation_id LIMIT ?4",
+-                    listOf(namespaces.inbox, namespaces.bundle, now, limit)) { r ->
++                    listOf(namespaces.inbox, namespaces.bundle, now, limit, namespaces.media.takeIf { includeMedia }, contactId)) { r ->
+                     val deadline = if (r.isNull(4)) now + r.long(3) else r.long(4)
+                     out += LocalDmEnvelope(org.ghost.sync.api.OperationId(r.blob(0)),
+                         org.ghost.sync.api.NamespaceId(r.blob(1)), r.blob(2), deadline)
+@@ -525,7 +536,8 @@
+                 val now = clock.nowEpochSeconds()
+                 val out = ArrayList<LocalDmEnvelope>()
+                 tx.sql.query("SELECT o.operation_id, o.namespace_id, o.ciphertext, o.ttl_seconds, o.deadline_hour " +
+-                    "FROM outbox_op o WHERE o.namespace_id = ?1 AND o.outcome = 'pending' AND o.released = 0 " +
++                    "FROM outbox_op o JOIN sync_namespace n ON n.namespace_id = o.namespace_id " +
++                    "WHERE o.namespace_id = ?1 AND n.consumer != 'media' AND o.outcome = 'pending' AND o.released = 0 " +
+                     "AND o.ciphertext IS NOT NULL AND o.not_before_minute <= ?2 " +
+                     "AND (o.deadline_hour IS NULL OR o.deadline_hour > ?2) " +
+                     "ORDER BY o.not_before_minute, o.operation_id LIMIT ?3", listOf(scope, now, limit)) { r ->
+@@ -562,22 +574,69 @@
+ 
+     /** Typed durable outcome for a local ACK, bound to the exact mesh object identity. */
+     fun depositLocalOutcome(namespace: org.ghost.sync.api.NamespaceId, ciphertext: ByteArray, expiryEpochSeconds: Long,
+-        localObjectId: ByteArray): org.ghost.sync.api.LocalDepositOutcome =
+-        stores.inbox.depositLocalOutcome(namespace, ciphertext, expiryEpochSeconds, localObjectId)
++        localObjectId: ByteArray, direct: Boolean = false): org.ghost.sync.api.LocalDepositOutcome {
++        val storageExpiry = if (direct) actor.call {
++            val own = contexts.get() ?: return@call null
++            val at = clock.nowEpochSeconds()
++            if (expiryEpochSeconds <= at) return@call null
++            val scope = namespace.toByteArray()
++            if (scope.contentEquals(own.inboxNamespace) || scope.contentEquals(own.card.mediaNamespace)) {
++                // The live grant limits transmission and acknowledgements. Once admitted, the
++                // recipient applies the authenticated message timer inside its ordinary receive path.
++                DmTime.ceilHour(at + DmTimers.DEADLINE_CAP_SECONDS)
++            } else if (scope.contentEquals(own.card.bundleNamespace)) expiryEpochSeconds else null
++        } ?: return org.ghost.sync.api.LocalDepositOutcome.REFUSED else expiryEpochSeconds
++        val outcome = stores.inbox.depositLocalOutcome(namespace, ciphertext, storageExpiry, localObjectId)
++        if (outcome != org.ghost.sync.api.LocalDepositOutcome.REFUSED ||
++            !retainedLocalMedia(namespace, ciphertext, localObjectId)
++        ) return outcome
++        return org.ghost.sync.api.LocalDepositOutcome.EXISTING_IDENTICAL
++    }
++
++    /** A retry can prove media custody after INGEST removes the inbox ciphertext. */
++    fun retainedLocalMedia(namespace: org.ghost.sync.api.NamespaceId, ciphertext: ByteArray, localObjectId: ByteArray): Boolean {
++        val files = mediaPipeline?.files ?: return false
++        return actor.call {
++            val self = contexts.get() ?: return@call false
++            if (!self.card.mediaNamespace.contentEquals(namespace.toByteArray())) return@call false
++            database.transaction { tx ->
++                val hash = java.security.MessageDigest.getInstance("SHA-256").digest(ciphertext)
++                var name: ByteArray? = null
++                tx.sql.query(
++                    "SELECT m.file_name FROM media_blob m JOIN inbox_blob i ON i.blob_hash = m.blob_hash " +
++                        "WHERE i.namespace_id = ?1 AND i.blob_hash = ?2 AND i.state = 'done' " +
++                        "AND i.local_object_id = ?3 AND m.origin = 'ingested'",
++                    listOf(namespace.toByteArray(), hash, localObjectId),
++                ) { name = it.blob(0) }
++                val file = name ?: return@transaction false
++                try {
++                    java.security.MessageDigest.isEqual(files.read(file), ciphertext)
++                } catch (_: org.ghost.media.store.CiphertextFilesException) {
++                    false
++                }
++            }
++        }
++    }
+ 
+     /** Applies a verified destination ACK to the existing outgoing item; this is not a read receipt. */
+-    fun markLocalDelivered(operationId: ByteArray): Boolean {
++    fun markLocalDelivered(operationId: ByteArray, mediaContact: ByteArray?, mediaScope: ByteArray?): Boolean {
+         require(operationId.size == 16)
+         return actor.call {
+-            database.transaction { tx ->
++            val dmResult = database.transaction { tx ->
+                 val messages = org.ghost.messaging.store.MessageStore()
+-                val op = messages.op(tx.sql, operationId) ?: return@transaction false
++                val op = messages.op(tx.sql, operationId)
++                var media = false
++                tx.sql.query("SELECT 1 FROM media_outbound_op WHERE operation_id = ?", listOf(operationId)) { media = true }
++                if (media) return@transaction if (op == null) null else false
++                if (op == null) return@transaction false
+                 val itemId = op.itemId ?: return@transaction false
+                 val item = messages.item(tx.sql, itemId) ?: return@transaction false
+                 messages.setItemState(tx, itemId, item.state, "sent")
+                 messages.setMessageState(tx, itemId, org.ghost.messaging.store.MessageStore.STATE_QUEUED, "sent")
+                 true
+             }
++            dmResult ?: (mediaContact != null && mediaScope != null &&
++                mediaSupport?.stepsForPass()?.localDelivery(mediaContact, mediaScope, operationId) == true)
+         }
+     }
+ 
+diff --git a/ghost/android/messaging/src/test/kotlin/org/ghost/messaging/MediaStepsTest.kt b/ghost/android/messaging/src/test/kotlin/org/ghost/messaging/MediaStepsTest.kt
+--- a/ghost/android/messaging/src/test/kotlin/org/ghost/messaging/MediaStepsTest.kt
++++ b/ghost/android/messaging/src/test/kotlin/org/ghost/messaging/MediaStepsTest.kt
+@@ -21,6 +21,7 @@
+ import org.ghost.storage.queryLong
+ import org.ghost.storage.queryString
+ import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
+ import org.junit.Assert.assertTrue
+ import org.junit.Test
+ import java.io.File
+@@ -188,6 +189,33 @@
+         )
+         assertTrue(result is MediaSteps.CommitResult.Committed)
+         return objectId
++    }
++
++    @Test
++    fun localDeliverySettlesOnlyExactOpenFragmentsAndDoesNotCountRelayCopies() {
++        OwnerWorld().use { world ->
++            val fx = seed(world)
++            world.sql.exec("UPDATE dm_contact SET trust_state='verified' WHERE contact_id=?", listOf(fx.contactId))
++            val objectId = commitObject(world, fx)
++            fx.steps.feed()
++            val ops = ArrayList<ByteArray>()
++            world.sql.query(
++                "SELECT operation_id FROM media_outbound_op WHERE object_id=? ORDER BY ordinal",
++                listOf(objectId),
++            ) { ops += it.blob(0) }
++            assertEquals(17, ops.size)
++            assertFalse(fx.steps.localDelivery(ByteArray(16), fx.mediaNs, ops.first()))
++            assertFalse(fx.steps.localDelivery(fx.contactId, ByteArray(32), ops.first()))
++            for (op in ops.dropLast(1)) assertTrue(fx.steps.localDelivery(fx.contactId, fx.mediaNs, op))
++            assertFalse(fx.steps.localDelivery(fx.contactId, fx.mediaNs, ops.first()))
++            assertEquals("uploading", world.sql.queryString("SELECT state FROM media_object WHERE object_id=?", listOf(objectId)))
++            assertTrue(fx.steps.localDelivery(fx.contactId, fx.mediaNs, ops.last()))
++            fx.steps.outcomes()
++            assertEquals("uploaded", world.sql.queryString("SELECT state FROM media_object WHERE object_id=?", listOf(objectId)))
++            assertEquals(17L, count(world.sql, "SELECT count(*) FROM media_fragment WHERE object_id=? AND upload_state='sent'", listOf(objectId)))
++            assertEquals(0L, count(world.sql,
++                "SELECT count(*) FROM outbox_delivery d JOIN media_outbound_op m USING(operation_id) WHERE d.state='verified'"))
++        }
+     }
+ 
+     @Test
+diff --git a/ghost/android/sync/src/main/kotlin/org/ghost/sync/engine/Maintenance.kt b/ghost/android/sync/src/main/kotlin/org/ghost/sync/engine/Maintenance.kt
+--- a/ghost/android/sync/src/main/kotlin/org/ghost/sync/engine/Maintenance.kt
++++ b/ghost/android/sync/src/main/kotlin/org/ghost/sync/engine/Maintenance.kt
+@@ -35,6 +35,7 @@
+             val now = ctx.now()
+             val parked = ctx.stores.outboxStore.parkWithoutCapability(tx, now)
+             if (trustedClock) {
++                ctx.stores.outboxStore.promotePersistedLocalMediaReceipts(tx)
+                 val closed = ctx.stores.outboxStore.close(tx, now)
+                 val decided = ctx.stores.outboxStore.decideAll(tx, now)
+                 PassReport(parked, closed, decided)
+diff --git a/ghost/android/sync/src/main/kotlin/org/ghost/sync/store/OutboxStore.kt b/ghost/android/sync/src/main/kotlin/org/ghost/sync/store/OutboxStore.kt
+--- a/ghost/android/sync/src/main/kotlin/org/ghost/sync/store/OutboxStore.kt
++++ b/ghost/android/sync/src/main/kotlin/org/ghost/sync/store/OutboxStore.kt
+@@ -3,6 +3,7 @@
+ import org.ghost.network.OnionAddress
+ import org.ghost.sync.api.BlobHash
+ import org.ghost.sync.api.CapabilityKind
++import org.ghost.sync.api.CapabilitySource
+ import org.ghost.sync.api.Consumer
+ import org.ghost.sync.api.EnqueueResult
+ import org.ghost.sync.api.InsufficientReplicasException
+@@ -369,8 +370,15 @@
+             sql.execUpdate(
+                 "UPDATE outbox_delivery SET state = 'verified' WHERE operation_id = ?1 AND relay_id = ?2 AND state = 'acked' " +
+                     "AND EXISTS (SELECT 1 FROM outbox_op o JOIN sync_namespace n ON n.namespace_id = o.namespace_id " +
+-                    "WHERE o.operation_id = outbox_delivery.operation_id AND n.consumer = ?3)",
+-                listOf(operationId.raw, relay.value, Consumer.DM.code),
++                "WHERE o.operation_id = outbox_delivery.operation_id " +
++                    "AND (n.consumer = ?3 OR (n.consumer = ?4 AND n.capability_source = ?5)))",
++                listOf(
++                    operationId.raw,
++                    relay.value,
++                    Consumer.DM.code,
++                    Consumer.MEDIA.code,
++                    CapabilitySource.LOCAL.code,
++                ),
+             )
+         }
+         val late = if (acked == 0) {
+@@ -614,6 +622,31 @@
+         ops.forEach { decide(tx, it, now) }
+         return changed
+     }
++
++    /**
++     * Bounded repair for LOCAL MEDIA receipts persisted before MD-1. The receipt timestamp is the
++     * durable validation marker; no CHECK/READ capability is consulted or created here.
++     */
++    fun promotePersistedLocalMediaReceipts(tx: SyncTransaction, limit: Int = 256): Int {
++        require(limit > 0) { "limit must be positive" }
++        val rows = tx.sql.rows(
++            "SELECT d.operation_id, d.relay_id FROM outbox_delivery d " +
++                "JOIN outbox_op o ON o.operation_id = d.operation_id " +
++                "JOIN sync_namespace n ON n.namespace_id = o.namespace_id " +
++                "WHERE d.state = 'acked' AND d.ack_minute IS NOT NULL " +
++                "AND n.consumer = 'media' AND n.capability_source = 'local' " +
++                "ORDER BY d.operation_id, d.relay_id LIMIT ?1",
++            listOf(limit),
++        ) { OperationRelay(OperationId(it.blob(0)), RelayId(it.long(1))) }
++        return rows.sumOf { row ->
++            tx.sql.execUpdate(
++                "UPDATE outbox_delivery SET state = 'verified' WHERE operation_id = ?1 AND relay_id = ?2 AND state = 'acked'",
++                listOf(row.operationId.raw, row.relayId.value),
++            )
++        }
++    }
++
++    private class OperationRelay(val operationId: OperationId, val relayId: RelayId)
+ 
+     /** M4 sweep: D1, D2 and W for every undecided op and every op still holding its payload. */
+     fun decideAll(tx: SyncTransaction, now: Long): Int {
+diff --git a/ghost/android/sync/src/test/kotlin/org/ghost/sync/store/StoreAttemptTest.kt b/ghost/android/sync/src/test/kotlin/org/ghost/sync/store/StoreAttemptTest.kt
+--- a/ghost/android/sync/src/test/kotlin/org/ghost/sync/store/StoreAttemptTest.kt
++++ b/ghost/android/sync/src/test/kotlin/org/ghost/sync/store/StoreAttemptTest.kt
+@@ -1,8 +1,10 @@
+ package org.ghost.sync.store
+ 
+ import org.ghost.sync.api.CapabilityKind
++import org.ghost.sync.api.CapabilitySource
+ import org.ghost.sync.api.Consumer
+ import org.ghost.sync.api.PrivacyMode
++import org.ghost.sync.api.OperationId
+ import org.ghost.sync.store.SyncWorld.Companion.DAY
+ import org.ghost.sync.store.SyncWorld.Companion.HOUR
+ import org.ghost.sync.store.SyncWorld.Companion.MINUTE
+@@ -132,6 +134,50 @@
+     }
+ 
+     @Test
++    fun localMediaReceiptIsValidatedForQuorumWithoutGrantingRead(): Unit = SyncWorld().use { w ->
++        val relays = w.relays(1, 2, 3)
++        val ns = w.namespace(
++            77, relays, listen = false, consumer = Consumer.MEDIA,
++            capabilitySource = CapabilitySource.LOCAL,
++        )
++        relays.forEach { w.capability(it, ns) }
++        val op = w.enqueue(77, ns)
++        val lease = w.tx { w.outbox.lease(it, op, relays[0], w.now, 60) }!!
++        assertFalse("LOCAL deposit must not schedule CHECK", lease.checkFirst)
++
++        assertEquals(ReceiptResult.ACKED, w.tx { w.outbox.recordReceipt(it, op, relays[0], w.now + 7 * DAY, w.now) })
++        assertEquals("verified", w.state(op, relays[0]))
++        assertEquals(1, w.stores.outbox.progress(op)!!.verifiedOperators)
++    }
++
++    @Test
++    fun maintenanceRepairsPersistedLocalMediaAckWithoutTouchingRedeemDmOrSubquorum(): Unit = SyncWorld().use { w ->
++        val relays = w.relays(1, 2, 3)
++        fun seed(seed: Int, consumer: Consumer, source: CapabilitySource): OperationId {
++            val ns = w.namespace(seed, relays, listen = false, consumer = consumer, capabilitySource = source)
++            relays.forEach { w.capability(it, ns) }
++            val op = w.enqueue(seed, ns)
++            w.tx { w.outbox.lease(it, op, relays[0], w.now, 60) }
++            w.raw("UPDATE outbox_delivery SET state = 'acked', inflight = 0, ack_minute = ?, copy_hour = ? WHERE operation_id = ? AND relay_id = ?", w.now, w.now, op, relays[0])
++            return op
++        }
++        val media = seed(78, Consumer.MEDIA, CapabilitySource.LOCAL)
++        val redeemMedia = seed(79, Consumer.MEDIA, CapabilitySource.REDEEM)
++        val dm = seed(80, Consumer.DM, CapabilitySource.LOCAL)
++
++        assertEquals("media:local", w.string("SELECT n.consumer || ':' || n.capability_source FROM sync_namespace n JOIN outbox_op o ON o.namespace_id = n.namespace_id WHERE o.operation_id = ?", media))
++        assertEquals("media:redeem", w.string("SELECT n.consumer || ':' || n.capability_source FROM sync_namespace n JOIN outbox_op o ON o.namespace_id = n.namespace_id WHERE o.operation_id = ?", redeemMedia))
++        assertEquals("dm:local", w.string("SELECT n.consumer || ':' || n.capability_source FROM sync_namespace n JOIN outbox_op o ON o.namespace_id = n.namespace_id WHERE o.operation_id = ?", dm))
++
++        assertEquals(1, w.tx { w.stores.outboxStore.promotePersistedLocalMediaReceipts(it) })
++        assertEquals("verified", w.state(media, relays[0]))
++        assertEquals("acked", w.state(redeemMedia, relays[0]))
++        assertEquals("acked", w.state(dm, relays[0]))
++        w.tx { w.stores.outboxStore.decide(it, media, w.now) }
++        assertEquals("pending", w.outcome(media))
++    }
++
++    @Test
+     fun ambiguousAndNotAppliedOutcomesDifferOnlyInTheCopyHour(): Unit = SyncWorld().use { w ->
+         val (ns, relays) = w.standardSet()
+         val op = w.enqueue(1, ns)
