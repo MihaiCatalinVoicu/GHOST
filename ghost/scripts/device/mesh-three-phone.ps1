@@ -96,6 +96,8 @@ function Invoke-Hop([string]$Left, [string]$Right, [string[]]$LeftFields, [strin
             $fields = if ($i -eq 0) { $LeftFields } else { $RightFields }
             $jobs += Start-Job -ScriptBlock {
                 param($Adb, $runner, $device, $fields, $gateDef, $adbDef)
+                $script:Adb = $Adb
+                $script:runner = $runner
                 Set-Item Function:Invoke-Adb ([scriptblock]::Create($adbDef))
                 Set-Item Function:Invoke-Gate ([scriptblock]::Create($gateDef))
                 Invoke-Gate $device $fields

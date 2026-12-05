@@ -20,10 +20,20 @@ Proba folosește două întâlniri radio succesive. Izolarea lui A de C rezultă
 - [Scriptul Windows](../../ghost/scripts/device/mesh-three-phone.ps1) face doar inventarul ADB dacă este apelat fără `-Run`. Rularea completă cere trei dispozitive USB distincte și autorizate, Wi-Fi Aware, Android API 29 sau mai nou și ARM64 pentru biblioteca nativă din acest APK. Toate telefoanele pornesc în mod avion, cu Wi-Fi activ și fără rețea implicită. Scriptul comută radiourile lui A și C și le restaurează la ieșire. Proba se oprește dacă se detectează o rețea implicită.
 - APK-ul compilat este `D:\ghmesh-251205-triplet.apk`, cu ID separat `org.ghost.app.meshtriplet` și SHA-256 `C78B80CCCD89528DA6DBE1C5AD40F681B017078E75B83485464B212D70B1CF31`. Instrumentarea sa este în copia de laborator, în `GateInstrumentation.kt` și `MeshForwardProbe.kt`. Profilurile sunt sintetice și pregătirea poate folosi pachete publice de chei transferate prin USB.
 - [Patch-ul de laborator](../../output/mesh-direct-samsung-2026-12-05/pregatire-trei-telefoane.patch) se aplică peste copia de lucru care a produs APK-ul celor două Samsunguri. El conține diferențele pentru instrumentare și ID-ul dedicat.
-- Rolurile propuse sunt A pe SM-N986B și B pe SM-S918B. Ambele au confirmat Wi-Fi Aware și ARM64. APK-ul separat a fost instalat pe ambele, iar autotestul nativ pentru reîncapsularea obiectului și păstrarea dovezii de origine a trecut. Inventarul ADB nu include încă un al treilea telefon. Sesiunile fizice succesive și dovada livrării pe C sunt în așteptare.
+- A este SM-N986B, B este SM-S918B și C este SM-S948B. Toate trei au confirmat Wi-Fi Aware și ARM64. Pe A și B a trecut și autotestul nativ pentru reîncapsularea obiectului și păstrarea dovezii de origine.
 
 Pentru operator, cu serialele ADB ale celor trei telefoane:
 
 ```powershell
 & 'D:\Forum\ghost\scripts\device\mesh-three-phone.ps1' -Run -A 'SERIAL-A' -B 'SERIAL-B' -C 'SERIAL-C' -Apk 'D:\ghmesh-251205-triplet.apk'
 ```
+
+## Rezultat fizic
+
+Toate trei telefoanele au fost în mod avion, fără rețea implicită. C avea radioul Wi-Fi oprit când A a creat mesajul nou `ghost forward f37d9f6fe8d94c79`. Scriptul a înregistrat obiectul și amprenta criptogramei pe A.
+
+La pornirea sesiunii A–B, instrumentarea de pe A a returnat `unavailable:current directional mesh grants required`. Proba s-a oprit înainte de stabilirea legăturii. Preluarea pe B, persistența după repornire, livrarea la C și confirmarea semnată rămân de verificat.
+
+`MeshDeviceBook.rendezvous` are nevoie de granturi `communicate` active în ambele sensuri. `MeshStore.grantBetween` și `MeshStore.forwardGrantsBetween` validează fiecare tip față de același ultim epoch al perechii direcționale. Când scriptul emite un grant `forward`, grantul anterior `communicate` din aceeași direcție iese din uz. Traseul are nevoie de ambele autorizații, cu verificările de semnătură, expirare și revocare active.
+
+Rularea confirmă și corecția din script pentru propagarea căii ADB și a numelui instrumentării în joburile PowerShell.
