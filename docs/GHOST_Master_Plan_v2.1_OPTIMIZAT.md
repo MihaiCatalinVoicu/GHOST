@@ -1,5 +1,7 @@
 # GHOST — Master Plan v2.1 (propunere optimizată)
 
+**Actualizare din 5 decembrie 2026.** [Lucrările rămase până la pilot și producție](design/plan-ramas-2026-12-05.md) corelează E0–E10 cu pachetele B/H/M/C și cu probele pe trei telefoane. ADR-80–84 documentează custodia offline, limitele releelor online, experimentul Pung, oferta pentru echipe și domeniul produsului.
+
 **Extensie documentară v2.2, 2026-10-31:** [specificația tehnică](GHOST_Technical_Specification_v2.2.md) și [roadmapul secvențial](GHOST_Roadmap_v2.2.md) adaugă mesh opțional între contacte/dispozitive verificate, mesaje vocale, apeluri locale E2EE și hardening APK. Secțiunile de audit inițial de mai jos sunt istorice; starea curentă declarată se citește în STATUS. Noua revizie nu închide porți și nu certifică implementarea.
 
 | Câmp | Valoare |

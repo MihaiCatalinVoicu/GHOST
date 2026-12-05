@@ -1,5 +1,18 @@
 # ADR-uri GHOST
 
+## Propuneri și clarificări din 5 decembrie 2026
+
+- [ADR-80 — Livrare locală între contacte verificate, cu păstrarea mesajului pe telefonul intermediar](ADR-80-mesh-offline-custodie.md)
+- [ADR-81 — Trei operatori online, disponibilitate și limitele protecției metadatelor](ADR-81-relee-independente-si-corelare.md)
+- [ADR-82 — Evaluarea Pung pentru mesaje text asincrone](ADR-82-pung-mesagerie-asincrona.md)
+- [ADR-83 — Pilot pentru echipe, acces plătit și separarea plăților](ADR-83-pilot-produs-si-plati.md)
+- [ADR-84 — Limita dintre Ghost, telefon și navigarea privată](ADR-84-limita-produs-browsing-si-os.md)
+
+Starea și probele fiecărei decizii sunt consemnate în ADR. [Ordinea de implementare și criteriile pilotului](../design/plan-ramas-2026-12-05.md).
+
+## Decizii fondatoare
+
+
 Toate ADR-urile de mai jos au fost aprobate de proprietarul proiectului pe 2026-09-10 și modifică *GHOST Technical Specification v2.0* conform `docs/GHOST_Master_Plan_v2.1_OPTIMIZAT.md`.
 
 | ADR | Titlu |

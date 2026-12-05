@@ -1,0 +1,9 @@
+# ADR-84 — Limita dintre Ghost, telefon și navigarea privată
+
+**Stare la 5 decembrie 2026.** Propunere de delimitare pentru pilot. Redeschidere în cercetare dacă apare o proprietate verificabilă pentru care un utilizator ar alege produsul.
+
+Ghost se concentrează pe conversațiile dintre utilizatori Ghost. Nota vocală este un obiect asincron criptat care poate aștepta livrarea. Apelul local E2EE cere ambii participanți prezenți, o legătură locală activă și autentificarea sesiunii audio. M4 și C0/M5 au bugete și probe proprii. Un apel către un număr obișnuit depinde de operatorul de telefonie și de celălalt capăt. OS-ul local îi poate proteja agenda, notificările și istoricul local în limitele dispozitivului. Nu poate impune E2EE interlocutorului obișnuit.
+
+Pentru browsingul de zi cu zi, comparația de proiect este Tor Browser pe un telefon întărit. Un browser rulat într-o VM poate muta procesarea de pe telefon, dar administratorul care controlează browserul la execuție poate vedea destinațiile și conținutul sesiunii. Două proxy-uri cu administrare separată depind de independența operatorilor. Cercetarea unui mixnet ar trebui să compare corelarea temporală și amprentarea browserului, întârzierile p95 la încărcare, compatibilitatea cu site-urile uzuale și consumul în repaus. Etichetele Pung pentru mesaje nu se aplică automat traficului web interactiv.
+
+Nu propunem dezvoltarea unui OS, browser sau serviciu de browsing în VM în cadrul pilotului. Pentru redeschidere, documentăm adversarul concret, datele accesibile operatorului chiar dacă solicită toate logurile și controlează serviciul, avantajul față de alternativa existentă și telefoanele pentru care îl putem menține. Pentru un OS, lista de modele trebuie să includă pornire verificată, actualizări de firmware și o durată de suport asumată.

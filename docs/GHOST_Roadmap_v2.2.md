@@ -1,5 +1,7 @@
 # GHOST - Roadmap de finalizare v2.2
 
+**Ordine de lucru actualizată la 5 decembrie 2026.** [Planul rămas, dependențele și criteriile de trecere](design/plan-ramas-2026-12-05.md) pornesc de la proba de reboot pe trei Samsung. Prioritățile sunt integrarea și testarea din UI a livrării offline, cu o evaluare Pung în paralel. Pachetele de audit, alpha, beta și admitere individuală a modulelor rămân obligatorii pentru scope-ul ales.
+
 Pași secvențiali până la producție: baza existentă, mesh opțional, mesaje vocale, apeluri locale E2EE și hardening APK
 
 Data: 31 octombrie 2026. Status: FINAL DOCUMENTAR. Pașii noi sunt planificați; niciun rezultat de implementare, test sau audit nu este certificat prin acest document.
