@@ -1,0 +1,750 @@
+diff --git a/ghost/android/ui/src/main/res/values/strings.xml b/ghost/android/ui/src/main/res/values/strings.xml
+--- a/ghost/android/ui/src/main/res/values/strings.xml
++++ b/ghost/android/ui/src/main/res/values/strings.xml
+@@ -288,6 +288,8 @@
+     <string name="dm_contact_unnamed">Unnamed contact</string>
+     <string name="dm_contact_add">New contact</string>
+     <string name="dm_contact_add_title">Add a contact</string>
++    <string name="dm_scan_qr">Scan QR code</string>
++    <string name="dm_camera_denied">Camera access was denied. Paste the QR payload below instead.</string>
+     <string name="dm_contact_add_body">Paste the person’s ghost://intro/ ticket. A legacy ghost://contact/ card remains an explicit compatibility path.</string>
+     <string name="dm_contact_add_confirm">Add contact</string>
+     <string name="dm_intro_request_confirm">Send introduction request</string>
+diff --git a/ghost/android/ui/src/main/res/values-ro/strings.xml b/ghost/android/ui/src/main/res/values-ro/strings.xml
+--- a/ghost/android/ui/src/main/res/values-ro/strings.xml
++++ b/ghost/android/ui/src/main/res/values-ro/strings.xml
+@@ -287,6 +287,8 @@
+     <string name="dm_contact_unnamed">Contact fără nume</string>
+     <string name="dm_contact_add">Contact nou</string>
+     <string name="dm_contact_add_title">Adaugă un contact</string>
++    <string name="dm_scan_qr">Scanează codul QR</string>
++    <string name="dm_camera_denied">Accesul la cameră a fost refuzat. Lipește mai jos payloadul QR.</string>
+     <string name="dm_contact_add_body">Lipește ticketul ghost://intro/ primit de la persoană. Cardul legacy ghost://contact/ rămâne o cale explicită de compatibilitate.</string>
+     <string name="dm_contact_add_confirm">Adaugă contactul</string>
+     <string name="dm_intro_request_confirm">Trimite cererea de introducere</string>
+diff --git a/ghost/android/ui/src/main/kotlin/org/ghost/ui/qr/QrScanner.kt b/ghost/android/ui/src/main/kotlin/org/ghost/ui/qr/QrScanner.kt
+--- a/ghost/android/ui/src/main/kotlin/org/ghost/ui/qr/QrScanner.kt
++++ b/ghost/android/ui/src/main/kotlin/org/ghost/ui/qr/QrScanner.kt
+@@ -9,11 +9,14 @@
+ import android.hardware.camera2.CameraDevice
+ import android.hardware.camera2.CameraManager
+ import android.hardware.camera2.CaptureRequest
++import android.hardware.camera2.params.StreamConfigurationMap
+ import android.media.ImageReader
++import android.util.Size
+ import android.view.Surface
+ import android.view.TextureView
+ import androidx.compose.runtime.Composable
+ import androidx.compose.runtime.DisposableEffect
++import androidx.compose.runtime.rememberUpdatedState
+ import androidx.compose.runtime.remember
+ import androidx.compose.ui.Modifier
+ import androidx.compose.ui.viewinterop.AndroidView
+@@ -22,7 +25,38 @@
+ import com.google.zxing.PlanarYUVLuminanceSource
+ import com.google.zxing.common.HybridBinarizer
+ import com.google.zxing.qrcode.QRCodeReader
+-import java.util.concurrent.Executors
++import java.nio.ByteBuffer
++import kotlin.math.abs
++
++/** Requests CAMERA only after the user has chosen the scan action. */
++@Composable
++fun rememberRequestCameraPermission(onResult: (Boolean) -> Unit): () -> Unit {
++    val owner = androidx.activity.compose.LocalActivityResultRegistryOwner.current as? androidx.lifecycle.LifecycleOwner
++    val pending = remember { arrayOfNulls<((Boolean) -> Unit)>(1) }
++    val launcher = androidx.activity.compose.rememberLauncherForActivityResult(
++        androidx.activity.result.contract.ActivityResultContracts.RequestPermission(),
++    ) { granted ->
++        val callback = pending[0]
++        pending[0] = null
++        callback?.invoke(granted)
++    }
++    DisposableEffect(owner) {
++        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
++            if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP) pending[0] = null
++        }
++        owner?.lifecycle?.addObserver(observer)
++        onDispose {
++            owner?.lifecycle?.removeObserver(observer)
++            pending[0] = null
++        }
++    }
++    return {
++        if (pending[0] == null) {
++            pending[0] = onResult
++            launcher.launch(Manifest.permission.CAMERA)
++        }
++    }
++}
+ 
+ /**
+  * Phase 13 design §4.7 (Q12, ADR-57): in-app QR scanning — Camera2 preview on a `TextureView`
+@@ -43,13 +77,18 @@
+     onRefused: () -> Unit,
+     modifier: Modifier = Modifier,
+ ) {
+-    val executor = remember { Executors.newSingleThreadExecutor { r -> Thread(r, "ghost-qr") } }
+-    val state = remember { ScannerState(executor, expected, onDecoded, onRefused) }
+-
+-    DisposableEffect(Unit) {
++    val latestDecoded = rememberUpdatedState(onDecoded)
++    val latestRefused = rememberUpdatedState(onRefused)
++    val state = remember(expected) { ScannerState(expected, { latestDecoded.value(it) }, { latestRefused.value() }) }
++    val owner = androidx.activity.compose.LocalActivityResultRegistryOwner.current as? androidx.lifecycle.LifecycleOwner
++    DisposableEffect(state, owner) {
++        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
++            if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP) state.stopCamera()
++        }
++        owner?.lifecycle?.addObserver(observer)
+         onDispose {
++            owner?.lifecycle?.removeObserver(observer)
+             state.close()
+-            executor.shutdown()
+         }
+     }
+ 
+@@ -59,13 +98,13 @@
+             TextureView(ctx).also { view ->
+                 view.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                     override fun onSurfaceTextureAvailable(surface: android.graphics.SurfaceTexture, width: Int, height: Int) {
+-                        state.start(ctx, view, Surface(surface), width, height)
++                        state.start(context, view, surface, width, height)
+                     }
+ 
+                     override fun onSurfaceTextureSizeChanged(surface: android.graphics.SurfaceTexture, width: Int, height: Int) = Unit
+ 
+                     override fun onSurfaceTextureDestroyed(surface: android.graphics.SurfaceTexture): Boolean {
+-                        state.close()
++                        state.stopCamera()
+                         return true
+                     }
+ 
+@@ -79,8 +118,36 @@
+ /** The payload kinds a screen may expect (§4.7); anything else is refused. */
+ enum class ExpectedPayload { INVITE, CONTACT_CARD_OR_LINK, CHANNEL_LINK, SAFETY_NUMBER, MESH_PAIRING }
+ 
++/** Copies only visible luma samples; Android planes may be direct, cropped, or padded. */
++internal fun copyLuminance(buffer: ByteBuffer, width: Int, height: Int, rowStride: Int, pixelStride: Int): ByteArray? {
++    val source = buffer.duplicate()
++    if (width <= 0 || height <= 0 || rowStride <= 0 || pixelStride <= 0) return null
++    val lastOffset = (height - 1L) * rowStride + (width - 1L) * pixelStride
++    if (lastOffset >= source.remaining() || width.toLong() * height > Int.MAX_VALUE) return null
++    val output = ByteArray(width * height)
++    val base = source.position()
++    var out = 0
++    for (row in 0 until height) {
++        val rowStart = base + row * rowStride
++        for (column in 0 until width) {
++            val index = rowStart + column * pixelStride
++            output[out++] = source.get(index)
++        }
++    }
++    return output
++}
++
++internal fun acceptsExpectedPayload(expected: ExpectedPayload, text: String): Boolean = when (expected) {
++    ExpectedPayload.INVITE -> text.startsWith("ghost://invite/")
++    ExpectedPayload.CONTACT_CARD_OR_LINK -> text.startsWith("ghost://contact/") || (text.length == 253 && text.startsWith("ghost://intro/"))
++    ExpectedPayload.CHANNEL_LINK -> text.startsWith("ghost://channel/")
++    ExpectedPayload.SAFETY_NUMBER -> text.removePrefix("GHOST-SN-").let {
++        text.startsWith("GHOST-SN-") && it.length == 87 && it.matches(Regex("[A-Za-z0-9_-]+"))
++    }
++    ExpectedPayload.MESH_PAIRING -> text.startsWith("ghost://mesh/")
++}
++
+ private class ScannerState(
+-    private val executor: java.util.concurrent.ExecutorService,
+     private val expected: ExpectedPayload,
+     private val onDecoded: (String) -> Unit,
+     private val onRefused: () -> Unit,
+@@ -88,108 +155,142 @@
+     private var camera: CameraDevice? = null
+     private var session: CameraCaptureSession? = null
+     private var reader: ImageReader? = null
++    private var previewSurface: Surface? = null
+     private val handlerThread = android.os.HandlerThread("ghost-qr").apply { start() }
+     private val handler = android.os.Handler(handlerThread.looper)
+-    private var busy = false
+-
+-    @android.annotation.SuppressLint("MissingPermission") // checked immediately before openCamera
+-    fun start(context: Context, view: TextureView, previewSurface: Surface, width: Int, height: Int) {
+-        if (context.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+-            onRefused()
+-            return
+-        }
+-        val manager = context.getSystemService(CameraManager::class.java)
+-        val id = manager.cameraIdList.firstOrNull { cid ->
+-            manager.getCameraCharacteristics(cid)
+-                .get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+-        } ?: manager.cameraIdList.firstOrNull() ?: run {
+-            onRefused()
+-            return
+-        }
+-        val imgReader = ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, 2)
+-        reader = imgReader
+-        imgReader.setOnImageAvailableListener({ r ->
+-            val image = r.acquireNextImage() ?: return@setOnImageAvailableListener
+-            if (busy) {
+-                image.close()
+-                return@setOnImageAvailableListener
+-            }
+-            busy = true
+-            try {
+-                decode(image)
+-            } finally {
+-                image.close()
+-                busy = false
+-            }
+-        }, handler)
+-        manager.openCamera(id, executor, object : CameraDevice.StateCallback() {
+-            override fun onOpened(device: CameraDevice) {
+-                camera = device
+-                val request = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+-                request.addTarget(previewSurface)
+-                request.addTarget(imgReader.surface)
+-                device.createCaptureSession(
+-                    listOf(previewSurface, imgReader.surface),
+-                    object : CameraCaptureSession.StateCallback() {
+-                        override fun onConfigured(s: CameraCaptureSession) {
+-                            session = s
+-                            s.setRepeatingRequest(request.build(), null, null)
+-                        }
+-
+-                        override fun onConfigureFailed(session: CameraCaptureSession) {
+-                            onRefused()
+-                        }
+-                    },
+-                    handler,
+-                )
+-            }
+-
+-            override fun onDisconnected(device: CameraDevice) = close()
+-
+-            override fun onError(device: CameraDevice, error: Int) = close()
+-        })
+-    }
+-
+-    private fun decode(image: android.media.Image) {
+-        val planes = image.planes
+-        val yPlane = planes[0]
+-        val source = PlanarYUVLuminanceSource(
+-            yPlane.buffer.array().copyOf(yPlane.buffer.remaining()),
+-            yPlane.rowStride,
+-            image.height,
+-            0,
+-            0,
+-            image.width,
+-            image.height,
+-            false,
+-        )
+-        val bitmap = BinaryBitmap(HybridBinarizer(source))
+-        val text = try {
+-            QRCodeReader().decode(bitmap, mapOf(DecodeHintType.TRY_HARDER to true)).text
+-        } catch (e: Exception) {
+-            null
+-        }
+-        if (text != null && accepted(text)) {
+-            handler.post { onDecoded(text) }
+-        }
+-    }
+-
+-    /** The screen's expectation (§4.7): a payload of another kind is refused, never acted on. */
+-    private fun accepted(text: String): Boolean = when (expected) {
+-        ExpectedPayload.INVITE -> text.startsWith("ghost://invite/")
+-        ExpectedPayload.CONTACT_CARD_OR_LINK -> text.startsWith("GHOST1") || text.startsWith("ghost://contact/")
+-        ExpectedPayload.CHANNEL_LINK -> text.startsWith("ghost://channel/")
+-        ExpectedPayload.SAFETY_NUMBER -> text.startsWith("GHOST-SN-") || text.length in 60..200
+-        ExpectedPayload.MESH_PAIRING -> text.startsWith("ghost://mesh/")
+-    }
+-
+-    fun close() {
+-        handlerThread.quitSafely()
++    private val main = android.os.Handler(android.os.Looper.getMainLooper())
++    private val imageLock = Any()
++    // Camera2 callbacks and all resource ownership changes run on main. Only image copying and
++    // QR decoding run on the worker. A stale decode can never finish a later scan.
++    private var generation = 0L
++    private var closed = false
++
++    @android.annotation.SuppressLint("MissingPermission")
++    fun start(context: Context, view: TextureView, texture: android.graphics.SurfaceTexture, width: Int, height: Int) {
++        if (closed) return
++        stopCamera()
++        val token = generation
++        try {
++            if (context.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
++                finish(token, null)
++                return
++            }
++            val manager = context.getSystemService(CameraManager::class.java)
++            val ids = manager.cameraIdList
++            val id = ids.firstOrNull {
++                manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
++            } ?: ids.firstOrNull()
++            if (id == null) {
++                finish(token, null)
++                return
++            }
++            val map = manager.getCameraCharacteristics(id).get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
++            val size = chooseSize(map, width, height, view.display?.rotation ?: 0)
++            if (size == null) {
++                finish(token, null)
++                return
++            }
++            texture.setDefaultBufferSize(size.width, size.height)
++            val preview = Surface(texture)
++            previewSurface = preview
++            val frames = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 2)
++            synchronized(imageLock) { reader = frames }
++            frames.setOnImageAvailableListener({ source ->
++                val plane = synchronized(imageLock) {
++                    if (reader !== source) return@setOnImageAvailableListener
++                    source.acquireLatestImage()?.use { image ->
++                        val y = image.planes[0]
++                        copyLuminance(y.buffer, image.width, image.height, y.rowStride, y.pixelStride)
++                    }
++                } ?: return@setOnImageAvailableListener
++                val bitmap = BinaryBitmap(HybridBinarizer(PlanarYUVLuminanceSource(
++                    plane, size.width, size.height, 0, 0, size.width, size.height, false,
++                )))
++                val text = try {
++                    QRCodeReader().decode(bitmap, mapOf(DecodeHintType.TRY_HARDER to true)).text
++                } catch (_: com.google.zxing.ReaderException) {
++                    return@setOnImageAvailableListener
++                }
++                main.post { finish(token, text.takeIf { acceptsExpectedPayload(expected, it) }) }
++            }, handler)
++            manager.openCamera(id, object : CameraDevice.StateCallback() {
++                override fun onOpened(device: CameraDevice) {
++                    if (generation != token) {
++                        device.close()
++                        return
++                    }
++                    camera = device
++                    try {
++                        val outputs = listOf(preview, frames.surface)
++                        val request = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
++                            outputs.forEach(::addTarget)
++                        }.build()
++                        device.createCaptureSession(outputs, object : CameraCaptureSession.StateCallback() {
++                            override fun onConfigured(configured: CameraCaptureSession) {
++                                if (generation != token) {
++                                    configured.close()
++                                    return
++                                }
++                                session = configured
++                                try {
++                                    configured.setRepeatingRequest(request, null, main)
++                                } catch (_: Exception) {
++                                    finish(token, null)
++                                }
++                            }
++                            override fun onConfigureFailed(failed: CameraCaptureSession) {
++                                failed.close()
++                                finish(token, null)
++                            }
++                        }, main)
++                    } catch (_: Exception) {
++                        finish(token, null)
++                    }
++                }
++                override fun onDisconnected(device: CameraDevice) {
++                    device.close()
++                    finish(token, null)
++                }
++                override fun onError(device: CameraDevice, error: Int) = onDisconnected(device)
++            }, main)
++        } catch (_: Exception) {
++            finish(token, null)
++        }
++    }
++
++    private fun finish(token: Long, text: String?) {
++        if (closed || token != generation) return
++        stopCamera()
++        if (text == null) onRefused() else onDecoded(text)
++    }
++
++    private fun chooseSize(map: StreamConfigurationMap?, width: Int, height: Int, rotation: Int): Size? {
++        val previewSizes = map?.getOutputSizes(android.graphics.SurfaceTexture::class.java).orEmpty().toSet()
++        val sizes = map?.getOutputSizes(ImageFormat.YUV_420_888).orEmpty().filter { it in previewSizes }
++        if (sizes.isEmpty()) return null
++        val portrait = rotation == 1 || rotation == 3
++        val targetWidth = if (portrait) height else width
++        val targetHeight = if (portrait) width else height
++        return sizes.minBy { abs(it.width - targetWidth) + abs(it.height - targetHeight) }
++    }
++
++    fun stopCamera() {
++        generation++
+         session?.close()
+         session = null
+         camera?.close()
+         camera = null
+-        reader?.close()
+-        reader = null
+-    }
+-}
++        synchronized(imageLock) {
++            reader?.close()
++            reader = null
++        }
++        previewSurface?.release()
++        previewSurface = null
++    }
++
++    fun close() {
++        closed = true
++        stopCamera()
++        handlerThread.quitSafely()
++    }
++}
+diff --git a/ghost/android/ui/src/main/kotlin/org/ghost/ui/feature/dm/DmScreens.kt b/ghost/android/ui/src/main/kotlin/org/ghost/ui/feature/dm/DmScreens.kt
+--- a/ghost/android/ui/src/main/kotlin/org/ghost/ui/feature/dm/DmScreens.kt
++++ b/ghost/android/ui/src/main/kotlin/org/ghost/ui/feature/dm/DmScreens.kt
+@@ -20,6 +20,7 @@
+ import androidx.compose.material3.Surface
+ import androidx.compose.material3.Text
+ import androidx.compose.runtime.Composable
++import androidx.compose.runtime.DisposableEffect
+ import androidx.compose.runtime.getValue
+ import androidx.compose.runtime.mutableStateOf
+ import androidx.compose.runtime.remember
+@@ -27,6 +28,7 @@
+ import androidx.compose.runtime.setValue
+ import androidx.compose.ui.Alignment
+ import androidx.compose.ui.Modifier
++import androidx.compose.ui.platform.LocalContext
+ import androidx.compose.ui.res.stringResource
+ import androidx.compose.ui.semantics.heading
+ import androidx.compose.ui.semantics.semantics
+@@ -44,7 +46,10 @@
+ import org.ghost.ui.protect.insertEmoji
+ import org.ghost.ui.protect.SensitiveText
+ import org.ghost.ui.protect.SensitiveTextView
++import org.ghost.ui.qr.ExpectedPayload
+ import org.ghost.ui.qr.QrImage
++import org.ghost.ui.qr.QrScanner
++import org.ghost.ui.qr.rememberRequestCameraPermission
+ 
+ private const val INTRO_LINK_PREFIX = "ghost://intro/"
+ 
+@@ -330,13 +335,28 @@
+     onAdded: () -> Unit,
+     onBack: () -> Unit,
+     modifier: Modifier = Modifier,
++    resetKey: Long = 0L,
++    isCurrent: () -> Boolean = { true },
+ ) {
+     val scope = rememberCoroutineScope()
+-    val card = remember { TextFieldState() }
+-    var answer by remember { mutableStateOf(ContactAddModel.Answer.DONT_KNOW) }
+-    var submitting by remember { mutableStateOf(false) }
+-    var failed by remember { mutableStateOf(false) }
+-    var introStored by remember { mutableStateOf(false) }
++    val card = remember(resetKey) { TextFieldState() }
++    var answer by remember(resetKey) { mutableStateOf(ContactAddModel.Answer.DONT_KNOW) }
++    var submitting by remember(resetKey) { mutableStateOf(false) }
++    var failed by remember(resetKey) { mutableStateOf(false) }
++    var introStored by remember(resetKey) { mutableStateOf(false) }
++    var scanning by remember(resetKey) { mutableStateOf(false) }
++    var cameraDenied by remember(resetKey) { mutableStateOf(false) }
++    var pendingPermissionEpoch by remember(resetKey) { mutableStateOf<Long?>(null) }
++    val context = LocalContext.current
++    val requestCamera = rememberRequestCameraPermission { granted ->
++        if (pendingPermissionEpoch == resetKey && isCurrent()) {
++            cameraDenied = !granted
++            scanning = granted
++        }
++    }
++    DisposableEffect(resetKey) {
++        onDispose { scanning = false }
++    }
+     val intro = card.text.toString().startsWith(INTRO_LINK_PREFIX)
+     Column(
+         modifier = modifier.fillMaxSize().padding(24.dp),
+@@ -347,6 +367,30 @@
+             style = MaterialTheme.typography.headlineSmall,
+             modifier = Modifier.semantics { heading() },
+         )
++        OutlinedButton(onClick = {
++            if (isCurrent()) {
++                pendingPermissionEpoch = resetKey
++                requestCamera()
++            }
++        }, enabled = !submitting && !scanning) {
++            Text(text = stringResource(R.string.dm_scan_qr))
++        }
++        if (scanning) {
++            QrScanner(
++                context = context,
++                expected = ExpectedPayload.CONTACT_CARD_OR_LINK,
++                onDecoded = { payload ->
++                    if (isCurrent()) {
++                        scanning = false
++                        cameraDenied = false
++                        card.edit { replace(0, length, payload) }
++                    }
++                },
++                onRefused = { if (isCurrent()) scanning = false },
++                modifier = Modifier.fillMaxWidth().height(240.dp),
++            )
++        }
++        if (cameraDenied) Text(text = stringResource(R.string.dm_camera_denied), style = MaterialTheme.typography.bodySmall)
+         Text(
+             text = stringResource(if (intro) R.string.dm_intro_request_body else R.string.dm_contact_add_body),
+             style = MaterialTheme.typography.bodyMedium,
+diff --git a/ghost/android/ui/src/main/kotlin/org/ghost/ui/feature/dm/TrustScreens.kt b/ghost/android/ui/src/main/kotlin/org/ghost/ui/feature/dm/TrustScreens.kt
+--- a/ghost/android/ui/src/main/kotlin/org/ghost/ui/feature/dm/TrustScreens.kt
++++ b/ghost/android/ui/src/main/kotlin/org/ghost/ui/feature/dm/TrustScreens.kt
+@@ -5,6 +5,7 @@
+ import androidx.compose.foundation.layout.Row
+ import androidx.compose.foundation.layout.fillMaxSize
+ import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.height
+ import androidx.compose.foundation.layout.padding
+ import androidx.compose.foundation.rememberScrollState
+ import androidx.compose.foundation.text.input.TextFieldState
+@@ -15,10 +16,13 @@
+ import androidx.compose.material3.Surface
+ import androidx.compose.material3.Text
+ import androidx.compose.runtime.Composable
++import androidx.compose.runtime.getValue
+ import androidx.compose.runtime.mutableStateOf
+ import androidx.compose.runtime.remember
++import androidx.compose.runtime.setValue
+ import androidx.compose.ui.Alignment
+ import androidx.compose.ui.Modifier
++import androidx.compose.ui.platform.LocalContext
+ import androidx.compose.ui.res.stringResource
+ import androidx.compose.ui.semantics.heading
+ import androidx.compose.ui.semantics.semantics
+@@ -30,6 +34,9 @@
+ import org.ghost.ui.gateway.SafetyNumberData
+ import org.ghost.ui.protect.GhostTextField
+ import org.ghost.ui.qr.QrImage
++import org.ghost.ui.qr.ExpectedPayload
++import org.ghost.ui.qr.QrScanner
++import org.ghost.ui.qr.rememberRequestCameraPermission
+ 
+ /** Contact requests: accept, reject silently, or block; the requester receives no decision signal. */
+ @Composable
+@@ -163,6 +170,13 @@
+     modifier: Modifier = Modifier,
+ ) {
+     val scanned = remember { TextFieldState() }
++    var scanning by remember { mutableStateOf(false) }
++    var cameraDenied by remember { mutableStateOf(false) }
++    val context = LocalContext.current
++    val requestCamera = rememberRequestCameraPermission { granted ->
++        cameraDenied = !granted
++        scanning = granted
++    }
+     Column(
+         modifier = modifier.fillMaxSize().padding(24.dp).verticalScroll(rememberScrollState()),
+         horizontalAlignment = Alignment.CenterHorizontally,
+@@ -184,6 +198,23 @@
+             val groups = data.digits.chunked(5).chunked(5) { it.joinToString(" ") }.joinToString("\n")
+             Text(text = groups, style = MaterialTheme.typography.titleMedium)
+             Text(text = stringResource(R.string.dm_safety_scan_hint), style = MaterialTheme.typography.bodySmall)
++            OutlinedButton(onClick = { requestCamera() }, enabled = !scanning) {
++                Text(text = stringResource(R.string.dm_scan_qr))
++            }
++            if (scanning) {
++                QrScanner(
++                    context = context,
++                    expected = ExpectedPayload.SAFETY_NUMBER,
++                    onDecoded = { payload ->
++                        scanning = false
++                        cameraDenied = false
++                        scanned.edit { replace(0, length, payload) }
++                    },
++                    onRefused = { scanning = false },
++                    modifier = Modifier.fillMaxWidth().height(240.dp),
++                )
++            }
++            if (cameraDenied) Text(text = stringResource(R.string.dm_camera_denied), style = MaterialTheme.typography.bodySmall)
+             GhostTextField(state = scanned, modifier = Modifier.fillMaxWidth())
+             Button(onClick = { onVerify(scanned.text.toString()) }, enabled = scanned.text.isNotBlank()) {
+                 Text(text = stringResource(R.string.dm_safety_verify_scan))
+diff --git a/ghost/android/ui/src/main/kotlin/org/ghost/ui/feature/settings/MeshScreens.kt b/ghost/android/ui/src/main/kotlin/org/ghost/ui/feature/settings/MeshScreens.kt
+--- a/ghost/android/ui/src/main/kotlin/org/ghost/ui/feature/settings/MeshScreens.kt
++++ b/ghost/android/ui/src/main/kotlin/org/ghost/ui/feature/settings/MeshScreens.kt
+@@ -39,6 +39,7 @@
+ import org.ghost.ui.qr.ExpectedPayload
+ import org.ghost.ui.qr.QrImage
+ import org.ghost.ui.qr.QrScanner
++import org.ghost.ui.qr.rememberRequestCameraPermission
+ 
+ /** Explicit, visible MESH policy, signed QR pairing and direct-session controls. */
+ @Composable
+@@ -48,7 +49,12 @@
+     val scope = rememberCoroutineScope()
+     val context = LocalContext.current
+     var scanning by remember(resetKey) { mutableStateOf(false) }
++    var cameraDenied by remember(resetKey) { mutableStateOf(false) }
+     val pasted = remember(resetKey) { TextFieldState() }
++    val requestCamera = rememberRequestCameraPermission { granted ->
++        cameraDenied = !granted
++        scanning = granted
++    }
+     LaunchedEffect(model) {
+         if (!model.load()) return@LaunchedEffect
+         while (isCurrent()) {
+@@ -60,6 +66,7 @@
+     DisposableEffect(model, resetKey) {
+         onDispose {
+             scanning = false
++            cameraDenied = false
+             pasted.edit { replace(0, length, "") }
+         }
+     }
+@@ -124,10 +131,11 @@
+             Button(onClick = { scope.launch { if (isCurrent()) model.prepare() } }, enabled = model.selected != null) {
+                 Text(stringResource(R.string.mesh_share))
+             }
+-            OutlinedButton(onClick = { if (isCurrent()) scanning = !scanning }, enabled = model.selected != null) {
++            OutlinedButton(onClick = { if (isCurrent()) requestCamera() }, enabled = model.selected != null && !scanning) {
+                 Text(stringResource(R.string.mesh_scan))
+             }
+         }
++        if (cameraDenied) Text(stringResource(R.string.dm_camera_denied), style = MaterialTheme.typography.bodySmall)
+         model.offer?.let { QrImage(payload = it, modifier = Modifier.align(Alignment.CenterHorizontally)) }
+         if (scanning) {
+             QrScanner(context, ExpectedPayload.MESH_PAIRING, onDecoded = {
+diff --git a/ghost/android/app/src/main/AndroidManifest.xml b/ghost/android/app/src/main/AndroidManifest.xml
+--- a/ghost/android/app/src/main/AndroidManifest.xml
++++ b/ghost/android/app/src/main/AndroidManifest.xml
+@@ -8,6 +8,8 @@
+     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+     <!-- ADR-20: the sync job's network constraint (required from targetSdk 34). -->
+     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
++    <!-- ADR-57: requested only when the user explicitly starts QR scanning; paste remains available. -->
++    <uses-permission android:name="android.permission.CAMERA" />
+     <!-- Phase 11's media3-exoplayer declares WAKE_LOCK in its manifest; GHOST holds no wake
+          locks (no setWakeMode call anywhere; the player is released at every hide and lock,
+          design faza13-ux.md §3.3). The permission is removed at the merge so the T15 allowlist
+@@ -21,6 +23,9 @@
+          a device without one uses the paste fallback (G-U11). -->
+     <uses-feature
+         android:name="android.hardware.camera"
++        android:required="false" />
++    <uses-feature
++        android:name="android.hardware.camera.autofocus"
+         android:required="false" />
+ 
+     <application
+diff --git a/ghost/android/app/src/main/kotlin/org/ghost/app/MainActivity.kt b/ghost/android/app/src/main/kotlin/org/ghost/app/MainActivity.kt
+--- a/ghost/android/app/src/main/kotlin/org/ghost/app/MainActivity.kt
++++ b/ghost/android/app/src/main/kotlin/org/ghost/app/MainActivity.kt
+@@ -52,10 +52,16 @@
+                 configuration.screenWidthDp.toFloat(),
+                 configuration.screenHeightDp.toFloat(),
+             )
+-            org.ghost.ui.shell.GhostRoot(
+-                clipboardOwner = androidx.compose.runtime.remember { app.clipboardOwner },
++            // GhostRoot supplies a localized Context. Keep the Activity's permission registry
++            // available to screens even when that Context no longer wraps the Activity.
++            androidx.compose.runtime.CompositionLocalProvider(
++                androidx.activity.compose.LocalActivityResultRegistryOwner provides this@MainActivity,
+             ) {
+-                org.ghost.app.ui.AppNav(app, windowSizeClass)
++                org.ghost.ui.shell.GhostRoot(
++                    clipboardOwner = androidx.compose.runtime.remember { app.clipboardOwner },
++                ) {
++                    org.ghost.app.ui.AppNav(app, windowSizeClass)
++                }
+             }
+         }
+     }
+diff --git a/ghost/android/app/src/main/kotlin/org/ghost/app/ui/AppNav.kt b/ghost/android/app/src/main/kotlin/org/ghost/app/ui/AppNav.kt
+--- a/ghost/android/app/src/main/kotlin/org/ghost/app/ui/AppNav.kt
++++ b/ghost/android/app/src/main/kotlin/org/ghost/app/ui/AppNav.kt
+@@ -1913,12 +1913,20 @@
+ @Composable
+ private fun ContactAddRoute(gateways: GatewaySet, backStack: BackStack) {
+     val model = remember { ContactAddModel(gateways.dm()) }
++    var generation by remember { mutableStateOf(0L) }
++    fun clearContent() {
++        generation++
++        model.clear()
++    }
+     val activity = androidx.compose.ui.platform.LocalContext.current as? org.ghost.app.MainActivity
+-    ContentResumeHost(activity, model::clear) {
++    ContentResumeHost(activity, ::clearContent) {
++        val contentGeneration = generation
+         ContactAddScreen(
+             model = model,
+-            onAdded = { backStack.pop() },
+-            onBack = { backStack.pop() },
++            onAdded = { if (contentGeneration == generation) backStack.pop() },
++            onBack = { if (contentGeneration == generation) backStack.pop() },
++            resetKey = contentGeneration,
++            isCurrent = { contentGeneration == generation },
+         )
+     }
+ }
+@@ -2348,7 +2356,8 @@
+     var resumeGeneration by remember { mutableStateOf(0) }
+     val currentClear by androidx.compose.runtime.rememberUpdatedState(onClear)
+     val currentResume by androidx.compose.runtime.rememberUpdatedState(onResume)
+-    DisposableEffect(lifecycleOwner) {
++    val host = lifecycleOwner ?: (androidx.activity.compose.LocalActivityResultRegistryOwner.current as? androidx.lifecycle.LifecycleOwner)
++    DisposableEffect(host) {
+         val resumeGate = ContentResumeGate()
+         val listener = object : ContentLock.Listener {
+             override fun onContentLock() {
+@@ -2363,9 +2372,9 @@
+             }
+         }
+         ContentLock.register(listener)
+-        lifecycleOwner?.lifecycle?.addObserver(observer)
++        host?.lifecycle?.addObserver(observer)
+         onDispose {
+-            lifecycleOwner?.lifecycle?.removeObserver(observer)
++            host?.lifecycle?.removeObserver(observer)
+             ContentLock.unregister(listener)
+             currentClear()
+         }
+diff --git a/ghost/android/ui/src/test/kotlin/org/ghost/ui/qr/QrScannerTest.kt b/ghost/android/ui/src/test/kotlin/org/ghost/ui/qr/QrScannerTest.kt
+new file mode 100644
+--- /dev/null
++++ b/ghost/android/ui/src/test/kotlin/org/ghost/ui/qr/QrScannerTest.kt
+@@ -0,0 +1,36 @@
++package org.ghost.ui.qr
++
++import java.nio.ByteBuffer
++import java.util.Base64
++import org.junit.Assert.assertArrayEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class QrScannerTest {
++    @Test
++    fun copiesDirectLumaPlane() {
++        val plane = ByteBuffer.allocateDirect(6)
++        plane.put(byteArrayOf(1, 2, 3, 4, 5, 6)).flip()
++        assertArrayEquals(byteArrayOf(1, 2, 3, 4, 5, 6), copyLuminance(plane, 3, 2, 3, 1))
++    }
++
++    @Test
++    fun copiesCroppedPaddedLumaPlane() {
++        val plane = ByteBuffer.wrap(byteArrayOf(99, 99, 10, 11, 12, 88, 88, 20, 21, 22, 77))
++            .apply { position(2); limit(10) }
++        assertArrayEquals(byteArrayOf(10, 11, 12, 20, 21, 22), copyLuminance(plane, 3, 2, 5, 1))
++    }
++
++    @Test
++    fun routesExpectedWireTypesAndRejectsWrongTypeOrTruncatedIntro() {
++        val safety = "GHOST-SN-" + Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(65) { it.toByte() })
++        assertTrue(acceptsExpectedPayload(ExpectedPayload.SAFETY_NUMBER, safety))
++        assertFalse(acceptsExpectedPayload(ExpectedPayload.SAFETY_NUMBER, safety.dropLast(1)))
++        assertFalse(acceptsExpectedPayload(ExpectedPayload.MESH_PAIRING, safety))
++        assertFalse(acceptsExpectedPayload(ExpectedPayload.CONTACT_CARD_OR_LINK, "ghost://intro/test"))
++        assertTrue(acceptsExpectedPayload(ExpectedPayload.CONTACT_CARD_OR_LINK, "ghost://intro/" + "y".repeat(253 - "ghost://intro/".length)))
++        assertFalse(acceptsExpectedPayload(ExpectedPayload.SAFETY_NUMBER, "1".repeat(60)))
++        assertTrue(acceptsExpectedPayload(ExpectedPayload.MESH_PAIRING, "ghost://mesh/test"))
++    }
++}
