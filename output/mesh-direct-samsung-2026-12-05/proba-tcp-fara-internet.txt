@@ -1,0 +1,38 @@
+GHOST, 5 decembrie 2026. SM-N986B (Android API 33) și SM-S918B (Android API 37).
+APK de laborator org.ghost.app.meshgate, SHA-256 pe primul rând al probei.
+Modul avion a dezactivat celula, Wi-Fi a rămas activ. Windows și USB au fost folosite pentru instrumentare.
+Proba a deschis și acceptat socketul TCP pe Wi-Fi Aware. Nu a trecut un text DM prin această probă.
+
+69BDE0A6F504737B3A359857C2292E73ED719144ED22BD7811E1C2CD838759D2
+Wifi        : 2
+Data        : 1
+Airplane    : 1
+Default     : Active default network: none
+Wifi        : 2
+Data        : 1
+Airplane    : 1
+Default     : Active default network: none
+INSTRUMENTATION_RESULT: dataPath=AVAILABLE
+INSTRUMENTATION_RESULT: result=PASSED
+INSTRUMENTATION_RESULT: tcp=ACCEPTED
+INSTRUMENTATION_CODE: -1
+INSTRUMENTATION_RESULT: dataPath=AVAILABLE
+INSTRUMENTATION_RESULT: result=PASSED
+INSTRUMENTATION_RESULT: tcp=CONNECTED
+INSTRUMENTATION_CODE: -1
+Wifi        : 2
+Data        : 1
+Airplane    : 1
+Default     : Active default network: none
+Wifi        : 2
+Data        : 1
+Airplane    : 1
+Default     : Active default network: none
+Wifi        : 1
+Data        : 1
+Airplane    : 0
+Default     : Active default network: 132
+Wifi        : 1
+Data        : 1
+Airplane    : 0
+Default     : Active default network: 111

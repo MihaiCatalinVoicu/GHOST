@@ -1,0 +1,259 @@
+--- a/ghost/android/app/src/lab/kotlin/org/ghost/app/MeshDeviceBook.kt
++++ b/ghost/android/app/src/lab/kotlin/org/ghost/app/MeshDeviceBook.kt
+@@ -6,7 +6,6 @@
+ import org.ghost.identity.IdentityManager
+ import org.ghost.identity.NoBackupFileSecretStore
+ import org.ghost.mesh.store.GrantRecord
+-import org.ghost.mesh.store.MeshPolicy
+ import org.ghost.mesh.store.MeshStore
+ import org.ghost.mesh.store.VerifiedDevice
+ import org.ghost.storage.SqlExecutor
+@@ -68,20 +67,6 @@
+             return MeshOwnDevice(public, noiseSeed, signingSeed)
+         } finally {
+             root.zeroize(); deviceRandom.fill(0); branches.forEach { it.fill(0) }
+-        }
+-    }
+-
+-    /** Registers only a device whose QR record matches the already verified DM contact. */
+-    fun registerPeer(contactId: ByteArray, device: MeshDevice) {
+-        val sql = database() ?: throw IllegalStateException("database is locked")
+-        val expected = crypto.deviceId(device.identityPublic, device.rolePublic, device.epoch)
+-        require(expected != null && MessageDigest.isEqual(expected, device.deviceId)) { "invalid device binding" }
+-        val own = own(contactId) ?: throw IllegalStateException("own MESH device is unavailable")
+-        try {
+-            store.verifyDevice(sql, VerifiedDevice(contactId, device.deviceId, device.identityPublic,
+-                device.rolePublic, device.epoch, fingerprint(device)), own.public.deviceId)
+-        } finally {
+-            own.clear()
+         }
+     }
+ 
+@@ -115,42 +100,43 @@
+         }
+     }
+ 
+-    /** Verifies and stores the peer's grant; identity, devices, operation, scope and epoch must match. */
+-    fun acceptGrant(contactId: ByteArray, encoded: ByteArray, now: Long,
+-        suppliedOwnScopes: List<ByteArray>? = null): Boolean {
+-        return runCatching {
+-            val grant = MeshGrantData.parse(encoded)
+-            val peer = peer(contactId) ?: return false
+-            val own = own(contactId) ?: return false
+-            try {
+-                val sql = database() ?: return false
+-                val policy = store.policy(sql)
+-                val expectedScopes = suppliedOwnScopes ?: messaging.ownLocalScopes()
+-                val issuerRole = grant.issuer.contentEquals(peer.rolePublic)
+-                val recipientRole = grant.recipient.contentEquals(own.public.rolePublic)
+-                val issuerDevice = grant.issuerDevice.contentEquals(peer.deviceId)
+-                val recipientDevice = grant.recipientDevice.contentEquals(own.public.deviceId)
+-                val same = issuerRole && recipientRole && issuerDevice && recipientDevice
++    /** Validates the QR binding and optional signed grant before atomically publishing the pairing. */
++    fun acceptPairing(contactId: ByteArray, peer: MeshDevice, encoded: ByteArray?, now: Long): Boolean {
++        val sql = database() ?: return false
++        val expected = crypto.deviceId(peer.identityPublic, peer.rolePublic, peer.epoch) ?: return false
++        if (!MessageDigest.isEqual(expected, peer.deviceId)) return false
++        val own = own(contactId) ?: return false
++        try {
++            val grant = encoded?.let(MeshGrantData::parse)
++            val ownScopes = if (grant == null) emptyList() else messaging.ownLocalScopes()
++            if (grant != null) {
++                val same = grant.issuer.contentEquals(peer.rolePublic) &&
++                    grant.recipient.contentEquals(own.public.rolePublic) &&
++                    grant.issuerDevice.contentEquals(peer.deviceId) &&
++                    grant.recipientDevice.contentEquals(own.public.deviceId)
+                 val scopeAllowed = when (grant.operation) {
+-                    MeshGrantData.Operation.COMMUNICATE -> grant.hopLimit == 0 && grant.scope.size == 2 &&
+-                        grant.scope.zip(sortedScopes(expectedScopes)).all { (a, b) -> a.contentEquals(b) }
+-                    MeshGrantData.Operation.FORWARD -> policy.mode != MeshPolicy.Mode.OFF && policy.forwarding &&
+-                        policy.clockTrusted && grant.hopLimit in 1..3 && grant.scope.isNotEmpty()
+-                    MeshGrantData.Operation.GATEWAY -> policy.mode == MeshPolicy.Mode.HYBRID && policy.gateway &&
+-                        policy.clockTrusted && grant.hopLimit == 0 && grant.scope.isNotEmpty()
++                    MeshGrantData.Operation.COMMUNICATE -> grant.hopLimit == 0 &&
++                        ownScopes.size == 2 && grant.scope.size == 2 &&
++                        grant.scope.zip(sortedScopes(ownScopes)).all { (a, b) -> a.contentEquals(b) }
++                    MeshGrantData.Operation.FORWARD -> grant.hopLimit in 1..3 && grant.scope.isNotEmpty()
++                    MeshGrantData.Operation.GATEWAY -> grant.hopLimit == 0 && grant.scope.isNotEmpty()
+                 }
+                 if (!same || !scopeAllowed) return false
+-                val previousEpoch = store.grantEpoch(sql, grant.issuer, grant.recipient)
+-                val verified = crypto.verifyGrant(encoded, now, previousEpoch)
+-                // Even an expired verdict advances local time; rollback cannot resurrect the grant later.
+-                if (!store.noteGrantUse(sql, now) || !verified) return false
+-                if (!store.acceptGrant(sql, record(grant), grant.issuer, grant.recipient, now)) return false
+-                true
+-            } finally {
+-                own.clear()
++                val previous = store.grantEpoch(sql, grant.issuer, grant.recipient)
++                if (!crypto.verifyGrant(requireNotNull(encoded), now, previous)) {
++                    store.noteGrantUse(sql, now)
++                    return false
++                }
+             }
+-        }.getOrDefault(false)
+-    }
++            return store.acceptPairing(sql, verifiedRecord(contactId, peer), verifiedRecord(contactId, own.public),
++                grant?.let(::record), now)
++        } finally {
++            own.clear()
++        }
++    }
++
++    private fun verifiedRecord(contactId: ByteArray, device: MeshDevice) =
++        VerifiedDevice(contactId, device.deviceId, device.identityPublic, device.rolePublic, device.epoch, fingerprint(device))
+ 
+     fun grant(sql: SqlExecutor, issuer: ByteArray, recipient: ByteArray, now: Long): MeshGrantData? {
+         if (!store.noteGrantUse(sql, now)) return null
+--- a/ghost/android/app/src/lab/kotlin/org/ghost/app/ui/MeshGatewayAdapter.kt
++++ b/ghost/android/app/src/lab/kotlin/org/ghost/app/ui/MeshGatewayAdapter.kt
+@@ -95,16 +95,8 @@
+         runCatching {
+             val pairing = MeshPairing.parse(payload)
+             val id = unhex(contactId)
+-            val sql = app.openDatabaseDirectly() ?: return@runCatching null
+-            // Resolve DM scopes before taking the SQL lock: the messaging actor uses its own transaction.
+-            val ownScopes = app.messagingWiring.ownLocalScopes()
+-            sql.transaction {
+-                app.meshDevices.registerPeer(id, pairing.device)
+-                val grant = pairing.grant
+-                check(grant == null ||
+-                    app.meshDevices.acceptGrant(id, grant, System.currentTimeMillis() / 1_000L, ownScopes)) {
+-                    "pairing grant was refused"
+-                }
++            if (!app.meshDevices.acceptPairing(id, pairing.device, pairing.grant, System.currentTimeMillis() / 1_000L)) {
++                return@runCatching null
+             }
+             encode(pairing.rendezvousId)
+         }.getOrNull()
+--- a/ghost/android/mesh-store/src/main/kotlin/org/ghost/mesh/store/MeshStore.kt
++++ b/ghost/android/mesh-store/src/main/kotlin/org/ghost/mesh/store/MeshStore.kt
+@@ -257,13 +257,45 @@
+         now: Long): Boolean = grantStateWrite {
+         require(now >= 0 && issuerRole.size == 32 && recipientRole.size == 32)
+         sql.transaction {
+-            val previous = grantEpoch(sql, issuerRole, recipientRole)
+             if (!advanceMaxTime(sql, now)) return@transaction false
+-            if (grant.epoch <= previous || grant.issuedAt > now || grant.expiry < now) return@transaction false
+-            putGrant(sql, grant)
+-            writeGrantEpoch(sql, issuerRole, recipientRole, previous, grant.epoch)
+-            true
+-        }
++            acceptGrantWrite(sql, grant, issuerRole, recipientRole, now) {}
++        }
++    }
++
++    /** Publishes the verified peer and its authenticated grant in one transaction. */
++    fun acceptPairing(sql: SqlExecutor, peer: VerifiedDevice, own: VerifiedDevice, grant: GrantRecord?,
++        now: Long): Boolean = invalidatingWrite {
++        require(peer.contactId.contentEquals(own.contactId))
++        sql.transaction {
++            if (grant == null) {
++                verifyDeviceWrite(sql, peer, own.deviceId)
++                return@transaction true
++            }
++            require(grant.issuerDevice.contentEquals(peer.deviceId) &&
++                grant.recipientDevice.contentEquals(own.deviceId))
++            val current = policy(sql)
++            val allowed = when (grant.operation) {
++                GrantRecord.Operation.COMMUNICATE -> true
++                GrantRecord.Operation.FORWARD -> current.mode != MeshPolicy.Mode.OFF && current.forwarding &&
++                    current.clockTrusted
++                GrantRecord.Operation.GATEWAY -> current.mode == MeshPolicy.Mode.HYBRID && current.gateway &&
++                    current.clockTrusted
++            }
++            if (!allowed || !advanceMaxTime(sql, now)) return@transaction false
++            acceptGrantWrite(sql, grant, peer.rolePublic, own.rolePublic, now) {
++                verifyDeviceWrite(sql, peer, own.deviceId)
++            }
++        }
++    }
++
++    private fun acceptGrantWrite(sql: SqlExecutor, grant: GrantRecord, issuerRole: ByteArray,
++        recipientRole: ByteArray, now: Long, verifyPeer: () -> Unit): Boolean {
++        val previous = grantEpoch(sql, issuerRole, recipientRole)
++        if (grant.epoch <= previous || grant.issuedAt > now || grant.expiry < now) return false
++        verifyPeer()
++        putGrant(sql, grant)
++        writeGrantEpoch(sql, issuerRole, recipientRole, previous, grant.epoch)
++        return true
+     }
+ 
+     /** Advances only the local clock high-water mark, without a write-lock upgrade inside an ACK lease. */
+@@ -286,7 +318,7 @@
+ 
+     /** QR/fingerprint verification is required both in the contact engine and in the device proof. */
+     fun verifyDevice(sql: SqlExecutor, device: VerifiedDevice, ownDeviceId: ByteArray? = null) = invalidatingWrite {
+-        verifyDeviceWrite(sql, device, ownDeviceId)
++        sql.transaction { verifyDeviceWrite(sql, device, ownDeviceId) }
+     }
+ 
+     private fun verifyDeviceWrite(sql: SqlExecutor, device: VerifiedDevice, ownDeviceId: ByteArray?) {
+@@ -303,7 +335,7 @@
+             listOf(device.contactId, device.deviceId, device.identityPublic, ownDeviceId)) {
+             previous += it.blob(0) to it.long(1)
+         }
+-        previous.forEach { (id, epoch) -> revokeDevice(sql, id, epoch) }
++        previous.forEach { (id, epoch) -> revokeDeviceWrite(sql, id, epoch) }
+         writeDevice(sql, device)
+     }
+ 
+@@ -337,12 +369,14 @@
+ 
+     fun revokeDevice(sql: SqlExecutor, deviceId: ByteArray, epoch: Long) = invalidatingWrite {
+         require(deviceId.size == 32 && epoch >= 0)
+-        sql.transaction {
+-            sql.execUpdate("UPDATE verified_device SET state = 'revoked', device_epoch = ?2 WHERE device_id = ?1 AND device_epoch <= ?2",
+-                listOf(deviceId, epoch))
+-            sql.execUpdate("UPDATE mesh_grant SET revoked = 1 WHERE issuer_device = ?1 OR recipient_device = ?1", listOf(deviceId))
+-            removeRevokedOrExpired(sql, Long.MAX_VALUE)
+-        }
++        sql.transaction { revokeDeviceWrite(sql, deviceId, epoch) }
++    }
++
++    private fun revokeDeviceWrite(sql: SqlExecutor, deviceId: ByteArray, epoch: Long) {
++        sql.execUpdate("UPDATE verified_device SET state = 'revoked', device_epoch = ?2 WHERE device_id = ?1 AND device_epoch <= ?2",
++            listOf(deviceId, epoch))
++        sql.execUpdate("UPDATE mesh_grant SET revoked = 1 WHERE issuer_device = ?1 OR recipient_device = ?1", listOf(deviceId))
++        removeRevokedOrExpired(sql, Long.MAX_VALUE)
+     }
+ 
+     /** Native grant signature/shape/epoch verification happens before this persistence call. */
+--- a/ghost/android/mesh-store/src/test/kotlin/org/ghost/mesh/store/MeshStoreTest.kt
++++ b/ghost/android/mesh-store/src/test/kotlin/org/ghost/mesh/store/MeshStoreTest.kt
+@@ -54,6 +54,35 @@
+             val unverified = VerifiedDevice(unverifiedContact, peer, ByteArray(32) { 9 }, ByteArray(32) { 10 }, 1,
+                 ByteArray(32) { 11 })
+             assertThrows { store.verifyDevice(db, unverified) }
++        }
++    }
++
++    @Test
++    fun pairingCommitsVerifiedPeerAndGrantTogether() {
++        world().use { db ->
++            val store = MeshStore()
++            val ownDevice = device(own)
++            val peerDevice = VerifiedDevice(contact, peer, ByteArray(32) { 7 },
++                ByteArray(32) { 13 }, 1, ByteArray(32) { 14 })
++            store.putOwnDevice(db, ownDevice)
++            val incoming = GrantRecord(grantId, 1, peer, own, GrantRecord.Operation.COMMUNICATE,
++                ByteArray(300) { 12 }, 100, 1_000, 1_000_000, 3, 70_000, 0)
++            assertFalse(store.acceptPairing(db, peerDevice, ownDevice, incoming, 99))
++            assertEquals(1L, db.queryLong("SELECT count(*) FROM verified_device"))
++
++            db.exec("CREATE TRIGGER pairing_fault BEFORE INSERT ON mesh_grant " +
++                "BEGIN SELECT RAISE(ABORT, 'fixture interruption'); END")
++            assertThrows { store.acceptPairing(db, peerDevice, ownDevice, incoming, 100) }
++            assertEquals(1L, db.queryLong("SELECT count(*) FROM verified_device"))
++            assertEquals(0L, db.queryLong("SELECT count(*) FROM mesh_grant"))
++            assertEquals(0L, store.grantEpoch(db, peerDevice.rolePublic, ownDevice.rolePublic))
++
++            db.exec("DROP TRIGGER pairing_fault")
++            assertTrue(store.acceptPairing(db, peerDevice, ownDevice, incoming, 100))
++            assertEquals(2L, db.queryLong("SELECT count(*) FROM verified_device"))
++            assertEquals(1L, db.queryLong("SELECT count(*) FROM mesh_grant"))
++            assertEquals(1L, store.grantEpoch(db, peerDevice.rolePublic, ownDevice.rolePublic))
++            assertFalse(store.acceptPairing(db, peerDevice, ownDevice, incoming, 101))
+         }
+     }
+ 

@@ -1,0 +1,112 @@
+GHOST | 5 decembrie 2026 | proba DM bidirectionala fara internet
+SM-N986B (API 33), rol first. SM-S918B (API 37), rol reply.
+APK de laborator: org.ghost.app.meshgate. Rolurile au folosit contacte verificate si granturi acceptate.
+Initializare de laborator si schimb de pachete prekey autentice prin USB inainte de proba.
+Continutul probei a trecut prin transportul Wi-Fi Aware al aplicatiei, in actorul DM normal.
+Toate cele patru verificari inainte si dupa: Wi-Fi activ in mod avion, fara retea implicita.
+Fiecare client a citit o copie a textului asteptat din propria conversatie si a confirmat propriul mesaj prin ACK.
+Incercarea anterioara a esuat la deschiderea sesiunii autentificate.
+
+Prima rulare confirmata
+38CE9671C66E8A15DA72F8480F6C463418192379F72390AE2E8B8A05A2C3CD4A
+WifiEnabled : True
+Airplane    : 1
+Default     : Active default network: none
+WifiEnabled : True
+Airplane    : 1
+Default     : Active default network: none
+first INSTRUMENTATION_RESULT: incoming.copies=1
+first INSTRUMENTATION_RESULT: link=CONNECTED
+first INSTRUMENTATION_RESULT: outgoing.sent=true
+first INSTRUMENTATION_RESULT: result=PASSED
+first INSTRUMENTATION_RESULT: send=QUEUED
+first INSTRUMENTATION_CODE: -1
+reply INSTRUMENTATION_RESULT: incoming.copies=1
+reply INSTRUMENTATION_RESULT: link=CONNECTED
+reply INSTRUMENTATION_RESULT: outgoing.sent=true
+reply INSTRUMENTATION_RESULT: result=PASSED
+reply INSTRUMENTATION_RESULT: send=QUEUED
+reply INSTRUMENTATION_CODE: -1
+WifiEnabled : True
+Airplane    : 1
+Default     : Active default network: none
+WifiEnabled : True
+Airplane    : 1
+Default     : Active default network: none
+WifiEnabled : True
+Airplane    : 0
+Default     : Active default network: 140
+WifiEnabled : True
+Airplane    : 0
+Default     : Active default network: 118
+
+Candidatul final, trei conversatii consecutive dupa reincercarea TCP pe acelasi endpoint
+14ED2B49C60333D16C2481BF76D02F1C7D89A9172936C9947FDF16A566EF8B81
+Fiecare tag identifica textul «ghost offline <tag> first» si replica «ghost offline <tag> reply».
+Wi-Fi activ in mod avion si fara retea implicita pe ambele telefoane inainte si dupa fiecare schimb.
+WifiEnabled : True
+Airplane    : 1
+Default     : Active default network: none
+WifiEnabled : True
+Airplane    : 1
+Default     : Active default network: none
+Offline exchange 1
+Synthetic conversation tag: df5c245d566c440c
+first INSTRUMENTATION_RESULT: incoming.copies=1
+first INSTRUMENTATION_RESULT: link=CONNECTED
+first INSTRUMENTATION_RESULT: outgoing.sent=true
+first INSTRUMENTATION_RESULT: result=PASSED
+first INSTRUMENTATION_RESULT: send=QUEUED
+first INSTRUMENTATION_CODE: -1
+reply INSTRUMENTATION_RESULT: incoming.copies=1
+reply INSTRUMENTATION_RESULT: link=CONNECTED
+reply INSTRUMENTATION_RESULT: outgoing.sent=true
+reply INSTRUMENTATION_RESULT: result=PASSED
+reply INSTRUMENTATION_RESULT: send=QUEUED
+reply INSTRUMENTATION_CODE: -1
+WifiEnabled : True
+Airplane    : 1
+Default     : Active default network: none
+WifiEnabled : True
+Airplane    : 1
+Default     : Active default network: none
+Offline exchange 2
+Synthetic conversation tag: 564d631b9e984a8c
+first INSTRUMENTATION_RESULT: incoming.copies=1
+first INSTRUMENTATION_RESULT: link=CONNECTED
+first INSTRUMENTATION_RESULT: outgoing.sent=true
+first INSTRUMENTATION_RESULT: result=PASSED
+first INSTRUMENTATION_RESULT: send=QUEUED
+first INSTRUMENTATION_CODE: -1
+reply INSTRUMENTATION_RESULT: incoming.copies=1
+reply INSTRUMENTATION_RESULT: link=CONNECTED
+reply INSTRUMENTATION_RESULT: outgoing.sent=true
+reply INSTRUMENTATION_RESULT: result=PASSED
+reply INSTRUMENTATION_RESULT: send=QUEUED
+reply INSTRUMENTATION_CODE: -1
+WifiEnabled : True
+Airplane    : 1
+Default     : Active default network: none
+WifiEnabled : True
+Airplane    : 1
+Default     : Active default network: none
+Offline exchange 3
+Synthetic conversation tag: 91c77fc4293a4517
+first INSTRUMENTATION_RESULT: incoming.copies=1
+first INSTRUMENTATION_RESULT: link=CONNECTED
+first INSTRUMENTATION_RESULT: outgoing.sent=true
+first INSTRUMENTATION_RESULT: result=PASSED
+first INSTRUMENTATION_RESULT: send=QUEUED
+first INSTRUMENTATION_CODE: -1
+reply INSTRUMENTATION_RESULT: incoming.copies=1
+reply INSTRUMENTATION_RESULT: link=CONNECTED
+reply INSTRUMENTATION_RESULT: outgoing.sent=true
+reply INSTRUMENTATION_RESULT: result=PASSED
+reply INSTRUMENTATION_RESULT: send=QUEUED
+reply INSTRUMENTATION_CODE: -1
+WifiEnabled : True
+Airplane    : 1
+Default     : Active default network: none
+WifiEnabled : True
+Airplane    : 1
+Default     : Active default network: none

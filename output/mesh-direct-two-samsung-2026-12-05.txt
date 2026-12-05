@@ -1,0 +1,23 @@
+GHOST | Test fizic de mesh direct | 5 decembrie 2026
+
+Dispozitive: Samsung SM-N986B (API 33) și SM-S918B (API 37), conectate prin USB pentru control.
+APK de laborator pe ambele: org.ghost.app.gate
+SHA-256: A776CB1371DBC46C653F239AB72EA8233611BCAB7AB8268F2BB56ADC0097D3AE
+Sursă de lucru: D:\Forum, HEAD a658f92d, cu modificări locale. APK-ul folosit era deja construit.
+Încercarea de asamblare din sursa curentă: :app:assembleGate --offline a eșuat la :identity:compileDebugKotlin, HighRiskPrerequisites.kt:30, Unresolved reference 'Domain'.
+
+1. Intrarea în mesagerie
+mesh-state: OFF pe ambele telefoane. Citirea cardului de contact a eșuat pe ambele: the DM layer did not open. La inițializarea prin instrumentarea gate a apărut și Method addObserver must be called on the main thread. Nu s-a format o pereche verificată de contacte pentru acest test.
+
+2. Descoperirea radio și deschiderea canalului
+O instrumentare temporară a pornit adaptorul Wi-Fi Aware din APK, în prim-plan, cu permisiunile radio și aceeași valoare sintetică de descoperire pe ambele telefoane. Fiecare telefon a descoperit serviciul celuilalt. Extras din bufferul Android de crash:
+SM-N986B 12-05 11:36:19.282 java.lang.IllegalStateException: Port and transport protocol information can only be specified on the Publisher device (which is the server
+SM-S918B 12-05 11:36:19.163 java.lang.IllegalStateException: Port and transport protocol information can only be specified on the Publisher device (which is the server
+Ambele stive din APK: WifiAwareAdapter.requestLink(WifiAwareAdapter.kt:108), apelat din onServiceDiscovered(WifiAwareAdapter.kt:92). Android indica o rețea implicită activă la această probă. Nu s-a deschis canalul local.
+
+3. Control separat fără acces la rețea
+Cu Wi-Fi și datele mobile oprite, dumpsys connectivity a raportat pe ambele: Active default network: none.
+Pe SM-N986B, gate cmd send, count 1, fără ID de contact inventat: INSTRUMENTATION_RESULT: error=unavailable:the DM layer did not open. Comanda s-a oprit înainte de selectarea destinatarului. Wi-Fi Aware nu a fost validat în această configurație. Niciun mesaj livrat și nicio confirmare de primire.
+
+4. Stare finală verificată
+Pe ambele telefoane: airplane_mode_on=0, wifi_on=1, mobile_data=1, rețea implicită activă. Permisiunile temporare de localizare și dispozitive din apropiere au revenit la starea inițială (refuzate). Instrumentarea local.ghost.probe a fost dezinstalată de pe ambele. APK-ul gate a rămas instalat și pe SM-S918B.

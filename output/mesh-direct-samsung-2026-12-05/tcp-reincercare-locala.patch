@@ -1,0 +1,73 @@
+--- a/ghost/android/app/src/lab/kotlin/org/ghost/app/LocalMeshService.kt
++++ b/ghost/android/app/src/lab/kotlin/org/ghost/app/LocalMeshService.kt
+@@ -304,7 +304,9 @@
+                 network == candidate.network && endpoint == candidate.peer
+             }
+             link = if (initiator) {
+-                val connected = LocalLink.connect(candidate.network, candidate.peer, authorizer)
++                val connected = LocalLink.connect(candidate.network, candidate.peer, authorizer) {
++                    generation == lifecycleGeneration.get() && state == State.AUTHENTICATING
++                }
+                 holder.onClose { connected.close() }
+                 connected
+             } else {
+--- a/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/LocalLink.kt
++++ b/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/LocalLink.kt
+@@ -1,6 +1,7 @@
+ package org.ghost.transport.local
+ 
+ import android.net.Network
++import android.os.SystemClock
+ import android.system.Os
+ import android.system.OsConstants
+ import android.system.StructTimeval
+@@ -9,6 +10,8 @@
+ import java.io.FileDescriptor
+ import java.io.FileInputStream
+ import java.io.FileOutputStream
++import java.io.InterruptedIOException
++import java.net.ConnectException
+ import java.net.InetSocketAddress
+ import java.net.Socket
+ 
+@@ -67,17 +70,34 @@
+     companion object {
+         const val CONNECT_TIMEOUT_MS = 15_000
+ 
+-        fun connect(network: Network, endpoint: LocalEndpoint, authorizer: EndpointAuthorizer): LocalLink {
++        fun connect(network: Network, endpoint: LocalEndpoint, authorizer: EndpointAuthorizer,
++            isCurrent: () -> Boolean = { true }): LocalLink {
+             require(authorizer.isAuthorized(network, endpoint)) { "endpoint is not authorized on this network" }
++            val address = InetSocketAddress(endpoint.address, endpoint.port)
++            val deadline = SystemClock.elapsedRealtime() + CONNECT_TIMEOUT_MS
++            // Wi-Fi Aware can announce the path to the initiator before the peer binds its socket.
++            // Retrying a refused connection uses the original endpoint, network and deadline.
++            while (isCurrent()) {
++                val remaining = deadline - SystemClock.elapsedRealtime()
++                if (remaining <= 0L) throw java.net.SocketTimeoutException("local connection deadline expired")
++                try {
++                    return connectOnce(network, address, remaining.toInt())
++                } catch (e: ConnectException) {
++                    val delay = deadline - SystemClock.elapsedRealtime()
++                    if (delay <= 0L) throw e
++                    Thread.sleep(minOf(200L, delay))
++                }
++            }
++            throw InterruptedIOException("local connection is no longer current")
++        }
++
++        private fun connectOnce(network: Network, address: InetSocketAddress, timeoutMillis: Int): LocalLink {
+             val socket = network.socketFactory.createSocket()
+             try {
+                 network.bindSocket(socket)
+-                socket.connect(InetSocketAddress(endpoint.address, endpoint.port), CONNECT_TIMEOUT_MS)
++                socket.connect(address, timeoutMillis)
+                 return LocalLink(socket)
+-            } catch (e: RuntimeException) {
+-                runCatching { socket.close() }
+-                throw e
+-            } catch (e: java.io.IOException) {
++            } catch (e: Exception) {
+                 runCatching { socket.close() }
+                 throw e
+             }

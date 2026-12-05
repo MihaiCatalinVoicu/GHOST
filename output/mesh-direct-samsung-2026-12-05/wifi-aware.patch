@@ -1,0 +1,901 @@
+--- a/ghost/android/transport-local/src/main/AndroidManifest.xml
++++ b/ghost/android/transport-local/src/main/AndroidManifest.xml
+@@ -3,4 +3,6 @@
+     <uses-feature android:name="android.hardware.wifi.aware" android:required="false" />
+     <uses-feature android:name="android.hardware.wifi.direct" android:required="false" />
+     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
++    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
++    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+ </manifest>
+--- a/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/WifiAwareAdapter.kt
++++ b/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/WifiAwareAdapter.kt
+@@ -20,17 +20,21 @@
+ import android.net.wifi.aware.WifiAwareSession
+ import android.os.Handler
+ import android.os.HandlerThread
+-import java.net.InetAddress // Numeric OS-provided local addresses only; no DNS or hostnames.
+-import java.util.concurrent.atomic.AtomicReference
+-
+-/** A verified-network candidate: Android supplies the peer's scoped address; no DNS or LAN scan occurs. */
++import java.net.Inet6Address
++import java.net.InetAddress
++import java.net.NetworkInterface
++import java.net.SocketException
++import java.security.MessageDigest
++
++/** Android supplies the endpoints for this network. The mesh session still authenticates the peer. */
+ class AwareLink(val network: Network, val ownAddress: InetAddress, val peer: LocalEndpoint) {
+     override fun toString(): String = "AwareLink(redacted)"
+ }
+ 
+-/** Wi-Fi Aware publish/subscribe and a TCP data-path for one explicit, visible rendezvous. */
++/** One visible Wi-Fi Aware rendezvous between the mesh initiator and responder. */
+ class WifiAwareAdapter(
+     context: Context,
++    private val initiator: Boolean,
+     private val onLink: (AwareLink) -> Unit,
+     private val onLost: () -> Unit = {},
+ ) : LocalRadioAdapter {
+@@ -38,52 +42,57 @@
+         ?: throw IllegalStateException("Wi-Fi Aware is unavailable")
+     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
+         ?: throw IllegalStateException("connectivity is unavailable")
+-    private val session = AtomicReference<WifiAwareSession?>()
+     private val thread = HandlerThread("ghost-local-discovery").apply { start() }
+     private val handler = Handler(thread.looper)
+ 
+-    /*
+-     * All lifecycle and candidate state is guarded by lock. onLink also runs under this reentrant
+-     * monitor: a concurrent stop() waits for an in-flight onLink, no onLink starts after stop()
+-     * returns, and onLink may reenter stop() without deadlocking. onLost is invoked outside lock
+-     * to avoid service-monitor/adapter-lock inversion; the service stopIfCurrent(generation) check
+-     * makes a late onLost a safe no-op when stop intervened. Android unregister/close operations
+-     * in stop() use snapshots outside the synchronized block.
+-     */
++    // onLink runs under lock so stop waits for delivery. onLost calls back outside the lock.
+     private val lock = Any()
+-    private val discoveries = mutableSetOf<DiscoverySession>()
+-    private val requests = mutableSetOf<ConnectivityManager.NetworkCallback>()
+-    private val peers = mutableSetOf<PeerHandle>()
+-    private val links = mutableMapOf<Network, PendingLink>()
+     private var running = false
+-
+-    private data class PendingLink(
+-        val peer: InetAddress,
+-        val port: Int,
+-        val own: InetAddress? = null,
+-        val emitted: Boolean = false,
+-    )
++    private var closed = false
++    private var attached: WifiAwareSession? = null
++    private var discovery: DiscoverySession? = null
++    private var selectedPeer: PeerHandle? = null
++    private var request: ConnectivityManager.NetworkCallback? = null
+ 
+     override fun startDiscovery(ephemeralServiceId: ByteArray) {
+         require(ephemeralServiceId.size == 16) { "ephemeral service id must be 16 bytes" }
+         synchronized(lock) {
+             if (running) return
+-            if (!manager.isAvailable) throw IllegalStateException("Wi-Fi Aware is not currently available")
++            check(!closed && manager.isAvailable) { "Wi-Fi Aware is not currently available" }
+             running = true
+         }
++        // The controller zeroes its input as soon as startDiscovery returns. The name disclosed
++        // during discovery and the PSK are independently derived from the agreed grant rendezvous.
++        val serviceName = derive(ephemeralServiceId, "ghost-aware-service-v1")
++        val passphrase = derive(ephemeralServiceId, "ghost-aware-psk-v1")
+         try {
+             manager.attach(object : AttachCallback() {
+-                override fun onAttached(attached: WifiAwareSession) {
++                override fun onAttached(session: WifiAwareSession) {
+                     val accepted = synchronized(lock) {
+-                        if (!running) false else {
+-                            session.set(attached)
++                        if (running) {
++                            attached = session
+                             true
++                        } else false
++                    }
++                    if (!accepted) {
++                        session.close()
++                        return
++                    }
++                    val callback = discoveryCallback(passphrase)
++                    try {
++                        if (initiator) {
++                            session.subscribe(SubscribeConfig.Builder().setServiceName(serviceName).build(),
++                                callback, handler)
++                        } else {
++                            session.publish(PublishConfig.Builder().setServiceName(serviceName).build(),
++                                callback, handler)
+                         }
++                    } catch (_: RuntimeException) {
++                        fail()
+                     }
+-                    if (!accepted) { attached.close(); return }
+-                    startSessions(attached, ephemeralServiceId.copyOf())
+-                }
+-                override fun onAttachFailed() { stop() }
++                }
++
++                override fun onAttachFailed() = fail()
+             }, handler)
+         } catch (e: RuntimeException) {
+             stop()
+@@ -91,151 +100,153 @@
+         }
+     }
+ 
+-    private fun startSessions(attached: WifiAwareSession, serviceId: ByteArray) {
+-        val serviceName = serviceId.joinToString("") { "%02x".format(it) }
+-        try {
+-            attached.publish(PublishConfig.Builder().setServiceName(serviceName).build(),
+-                object : DiscoverySessionCallback() {
+-                    override fun onPublishStarted(publishDiscoverySession: PublishDiscoverySession) {
+-                        val accepted = synchronized(lock) {
+-                            if (!running) false else {
+-                                discoveries += publishDiscoverySession
+-                                true
+-                            }
+-                        }
+-                        if (!accepted) publishDiscoverySession.close()
+-                    }
+-                }, handler)
+-            attached.subscribe(SubscribeConfig.Builder().setServiceName(serviceName).build(),
+-                object : DiscoverySessionCallback() {
+-                    override fun onSubscribeStarted(subscribeDiscoverySession: SubscribeDiscoverySession) {
+-                        val accepted = synchronized(lock) {
+-                            if (!running) false else {
+-                                discoveries += subscribeDiscoverySession
+-                                true
+-                            }
+-                        }
+-                        if (!accepted) subscribeDiscoverySession.close()
+-                    }
+-                    override fun onServiceDiscovered(
+-                        peerHandle: PeerHandle,
+-                        serviceSpecificInfo: ByteArray?,
+-                        matchFilter: List<ByteArray>?,
+-                    ) {
+-                        val accepted = synchronized(lock) {
+-                            running && peers.size < 4 && peers.add(peerHandle)
+-                        }
+-                        if (!accepted) return
+-                        requestLink(peerHandle)
+-                    }
+-                }, handler)
+-        } catch (e: RuntimeException) {
+-            stop()
+-            throw e
+-        } finally {
+-            serviceId.fill(0)
+-        }
+-    }
+-
+-    private fun requestLink(peer: PeerHandle) {
+-        val discovery = synchronized(lock) {
+-            if (!running) null else discoveries.filterIsInstance<SubscribeDiscoverySession>().lastOrNull()
+-        } ?: return
+-        val specifier = WifiAwareNetworkSpecifier.Builder(discovery, peer)
+-            .setPort(AWARE_TCP_PORT)
+-            .setTransportProtocol(TCP_PROTOCOL)
+-            .build()
+-        val request = NetworkRequest.Builder()
+-            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+-            .setNetworkSpecifier(specifier)
++    private fun discoveryCallback(passphrase: String) = object : DiscoverySessionCallback() {
++        override fun onPublishStarted(session: PublishDiscoverySession) = saveSession(session)
++        override fun onSubscribeStarted(session: SubscribeDiscoverySession) = saveSession(session)
++        override fun onSessionConfigFailed() = fail()
++
++        override fun onServiceDiscovered(peer: PeerHandle, info: ByteArray?, filter: List<ByteArray>?) {
++            if (!initiator) return
++            val session = selectPeer(peer) ?: return
++            attempt { session.sendMessage(peer, HELLO_ID, HELLO) }
++        }
++
++        override fun onMessageReceived(peer: PeerHandle, message: ByteArray) {
++            if (initiator) {
++                val session = synchronized(lock) {
++                    discovery?.takeIf { running && selectedPeer == peer && request == null }
++                } ?: return
++                if (message.contentEquals(READY)) attempt { requestLink(session, peer, passphrase) }
++            } else {
++                if (!message.contentEquals(HELLO)) return
++                val session = selectPeer(peer) ?: return
++                attempt {
++                    if (requestLink(session, peer, passphrase)) session.sendMessage(peer, READY_ID, READY)
++                }
++            }
++        }
++
++        override fun onMessageSendFailed(messageId: Int) = fail()
++    }
++
++    private fun saveSession(session: DiscoverySession) {
++        val accepted = synchronized(lock) {
++            if (running) {
++                discovery = session
++                true
++            } else false
++        }
++        if (!accepted) session.close()
++    }
++
++    private fun selectPeer(peer: PeerHandle): DiscoverySession? = synchronized(lock) {
++        if (!running || selectedPeer != null) return@synchronized null
++        discovery?.also { selectedPeer = peer }
++    }
++
++    private fun requestLink(session: DiscoverySession, peer: PeerHandle, passphrase: String): Boolean {
++        val specifier = WifiAwareNetworkSpecifier.Builder(session, peer).setPskPassphrase(passphrase)
++        if (!initiator) specifier.setPort(AWARE_TCP_PORT).setTransportProtocol(TCP_PROTOCOL)
++        val networkRequest = NetworkRequest.Builder()
++            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
++            .setNetworkSpecifier(specifier.build())
+             .build()
+         val callback = object : ConnectivityManager.NetworkCallback() {
++            private var remote: Inet6Address? = null
++            private var own: Inet6Address? = null
++            private var interfaceIndex: Int = 0
++            private var emitted = false
++
+             override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
++                val info = capabilities.transportInfo as? WifiAwareNetworkInfo ?: return
++                if (initiator && (info.port != AWARE_TCP_PORT || info.transportProtocol != TCP_PROTOCOL)) return
++                remote = info.peerIpv6Addr?.takeIf { it.isLinkLocalAddress }
++                emitIfReady(network)
++            }
++
++            override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
++                own = properties.linkAddresses.asSequence().mapNotNull { it.address as? Inet6Address }
++                    .firstOrNull { it.isLinkLocalAddress }
++                // LinkProperties may supply fe80:: without a scope. The NDP interface is the
++                // only valid zone for both link-local socket addresses, including the listener.
++                interfaceIndex = try {
++                    properties.interfaceName?.let { NetworkInterface.getByName(it)?.index } ?: 0
++                } catch (_: SocketException) {
++                    0
++                }
++                emitIfReady(network)
++            }
++
++            private fun emitIfReady(network: Network) {
++                val local = own ?: return
++                val address = remote ?: return
++                if (interfaceIndex <= 0) return
++                val scopedLocal = Inet6Address.getByAddress(null, local.address, interfaceIndex)
++                val scopedPeer = Inet6Address.getByAddress(null, address.address, interfaceIndex)
+                 synchronized(lock) {
+-                    if (!running) return
+-                    val info = capabilities.transportInfo as? WifiAwareNetworkInfo ?: return
+-                    val address = info.peerIpv6Addr ?: return
+-                    if (!LocalEndpoint.isAllowedAddress(address) || info.port != AWARE_TCP_PORT) return
+-                    val previous = links[network]
+-                    val samePeer = previous != null && previous.peer == address && previous.port == info.port
+-                    links[network] = PendingLink(
+-                        peer = address,
+-                        port = info.port,
+-                        own = previous?.own,
+-                        emitted = samePeer && previous?.emitted == true,
+-                    )
+-                }
+-                maybeEmit(network)
+-            }
+-            override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
+-                synchronized(lock) {
+-                    if (!running) return
+-                    val pending = links[network] ?: return
+-                    val own = properties.linkAddresses.map { it.address }.firstOrNull {
+-                        LocalEndpoint.isAllowedAddress(it) && it.address.size == pending.peer.address.size
+-                    } ?: return
+-                    links[network] = pending.copy(
+-                        own = own,
+-                        emitted = pending.emitted && pending.own == own,
+-                    )
+-                }
+-                maybeEmit(network)
+-            }
+-            override fun onLost(network: Network) {
+-                val notify = synchronized(lock) {
+-                    val knownCandidate = links.remove(network) != null
+-                    running && knownCandidate
+-                }
+-                if (notify) onLost()
+-            }
+-        }
++                    if (!running || emitted) return
++                    emitted = true
++                    onLink(AwareLink(network, scopedLocal, LocalEndpoint(scopedPeer, AWARE_TCP_PORT)))
++                }
++            }
++
++            override fun onLost(network: Network) = fail()
++            override fun onUnavailable() = fail()
++        }
++        synchronized(lock) {
++            if (!running || request != null) return false
++            connectivity.requestNetwork(networkRequest, callback, handler, REQUEST_TIMEOUT_MS)
++            request = callback
++            return true
++        }
++    }
++
++    private inline fun attempt(operation: () -> Unit) {
+         try {
+-            connectivity.requestNetwork(request, callback, handler)
+-            val accepted = synchronized(lock) {
+-                if (!running) false else {
+-                    requests += callback
+-                    true
+-                }
+-            }
+-            if (!accepted) runCatching { connectivity.unregisterNetworkCallback(callback) }
+-        } catch (e: RuntimeException) {
+-            synchronized(lock) {
+-                requests.remove(callback)
+-                peers.remove(peer)
+-            }
+-            throw e
+-        }
+-    }
+-
+-    private fun maybeEmit(network: Network) {
+-        synchronized(lock) {
+-            if (!running) return
+-            val pending = links[network] ?: return
+-            val own = pending.own ?: return
+-            if (pending.emitted) return
+-            links[network] = pending.copy(emitted = true)
+-            onLink(AwareLink(network, own, LocalEndpoint(pending.peer, pending.port)))
++            operation()
++        } catch (_: RuntimeException) {
++            fail()
++        }
++    }
++
++    private fun fail() {
++        if (synchronized(lock) { running }) {
++            stop()
++            onLost()
+         }
+     }
+ 
+     override fun stop() {
+-        val (requestSnapshot, discoverySnapshot, attached) = synchronized(lock) {
++        val (callback, session, aware) = synchronized(lock) {
++            if (closed) return
+             running = false
+-            val snapshots = Triple(requests.toList(), discoveries.toList(), session.getAndSet(null))
+-            requests.clear()
+-            discoveries.clear()
+-            peers.clear()
+-            links.clear()
+-            snapshots
+-        }
+-        requestSnapshot.forEach { runCatching { connectivity.unregisterNetworkCallback(it) } }
+-        discoverySnapshot.forEach { runCatching { it.close() } }
+-        attached?.close()
++            closed = true
++            Triple(request, discovery, attached).also {
++                request = null
++                discovery = null
++                attached = null
++                selectedPeer = null
++            }
++        }
++        callback?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }
++        session?.let { runCatching { it.close() } }
++        aware?.let { runCatching { it.close() } }
+         thread.quitSafely()
+     }
+ 
+     companion object {
+         const val AWARE_TCP_PORT = 41_873
+         private const val TCP_PROTOCOL = 6
++        private const val REQUEST_TIMEOUT_MS = 15_000
++        private const val HELLO_ID = 1
++        private const val READY_ID = 2
++        private val HELLO = byteArrayOf(HELLO_ID.toByte())
++        private val READY = byteArrayOf(READY_ID.toByte())
++
++        private fun derive(rendezvous: ByteArray, domain: String): String {
++            val digest = MessageDigest.getInstance("SHA-256")
++            digest.update(domain.toByteArray(Charsets.US_ASCII))
++            return digest.digest(rendezvous).take(16).joinToString("") { "%02x".format(it) }
++        }
+     }
+ }
+--- a/ghost/android/app/src/lab/kotlin/org/ghost/app/LocalMeshService.kt
++++ b/ghost/android/app/src/lab/kotlin/org/ghost/app/LocalMeshService.kt
+@@ -223,12 +223,20 @@
+             return false
+         }
+         val peer = book.peer(contactId)
+-        if (book.own(contactId) == null || peer == null) {
++        val own = book.own(contactId)
++        if (own == null || peer == null) {
++            own?.clear()
+             state = State.UNAVAILABLE
+             return false
+         }
++        val role = unsignedCompare(own.public.deviceId, peer.deviceId)
++        own.clear()
++        if (role == 0) {
++            state = State.UNAVAILABLE
++            return false
++        }
+         return try {
+-            val adapter = WifiAwareAdapter(context,
++            val adapter = WifiAwareAdapter(context, role < 0,
+                 { link -> offerHandshake(contactId, link, generation, peer.deviceId) },
+                 { stopIfCurrent(generation) })
+             val next = LocalTransportController(adapter)
+@@ -744,7 +752,9 @@
+             PackageManager.PERMISSION_GRANTED
+         val location = Build.VERSION.SDK_INT < 29 || context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) ==
+             PackageManager.PERMISSION_GRANTED
+-        return nearby && location
++        val localNetwork = Build.VERSION.SDK_INT < 37 ||
++            context.checkSelfPermission("android.permission.ACCESS_LOCAL_NETWORK") == PackageManager.PERMISSION_GRANTED
++        return nearby && location && localNetwork
+     }
+ 
+     private fun unsignedCompare(a: ByteArray, b: ByteArray): Int {
+--- a/ghost/android/transport-local/src/test/kotlin/org/ghost/transport/local/WifiAwareAdapterSourceTest.kt
++++ b/ghost/android/transport-local/src/test/kotlin/org/ghost/transport/local/WifiAwareAdapterSourceTest.kt
+@@ -5,160 +5,42 @@
+ import org.junit.Assert.assertTrue
+ import org.junit.Test
+ 
+-/** Static source guard only; this is not an Android runtime or concurrency stress test. */
++/** Source guard for the Android callback wiring, complemented by a two-device test. */
+ class WifiAwareAdapterSourceTest {
+     private val source get() = File("src/main/kotlin/org/ghost/transport/local/WifiAwareAdapter.kt").readText()
+ 
+-    private fun dedupGuarded(text: String): Boolean {
+-        val capabilities = text.substringAfter("override fun onCapabilitiesChanged")
+-            .substringBefore("override fun onLinkPropertiesChanged")
+-        val properties = text.substringAfter("override fun onLinkPropertiesChanged")
+-            .substringBefore("override fun onLost")
+-        val emit = text.substringAfter("private fun maybeEmit(network: Network)")
+-            .substringBefore("override fun stop()")
+-        val markEmitted = emit.indexOf("links[network] = pending.copy(emitted = true)")
+-        val deliver = emit.indexOf("onLink(AwareLink(network, own, LocalEndpoint(pending.peer, pending.port)))")
+-        return text.contains("val emitted: Boolean = false") &&
+-            capabilities.contains("val previous = links[network]") &&
+-            capabilities.contains(
+-                "val samePeer = previous != null && previous.peer == address && previous.port == info.port",
+-            ) &&
+-            capabilities.contains("own = previous?.own") &&
+-            capabilities.contains("emitted = samePeer && previous?.emitted == true") &&
+-            properties.contains("links[network] = pending.copy(") &&
+-            properties.contains("own = own") &&
+-            properties.contains("emitted = pending.emitted && pending.own == own") &&
+-            emit.contains("if (pending.emitted) return") &&
+-            markEmitted >= 0 && deliver > markEmitted &&
+-            text.indexOf("onLink(AwareLink(") == text.lastIndexOf("onLink(AwareLink(")
++    private fun usesAwareRoles(text: String): Boolean {
++        val link = text.substringAfter("private fun requestLink").substringBefore("val callback")
++        return link.contains("if (!initiator) specifier.setPort(AWARE_TCP_PORT).setTransportProtocol(TCP_PROTOCOL)") &&
++            link.contains(".addTransportType(NetworkCapabilities.TRANSPORT_WIFI_AWARE)") &&
++            link.contains(".setPskPassphrase(passphrase)")
+     }
+ 
+-    private fun runningGuarded(text: String): Boolean {
+-        val attached = text.substringAfter("override fun onAttached")
+-            .substringBefore("override fun onAttachFailed")
+-        val publish = text.substringAfter("override fun onPublishStarted")
+-            .substringBefore("override fun onSubscribeStarted")
+-        val subscribe = text.substringAfter("override fun onSubscribeStarted")
+-            .substringBefore("override fun onServiceDiscovered")
+-        val discovered = text.substringAfter("override fun onServiceDiscovered")
+-            .substringBefore("private fun requestLink")
+-        val capabilities = text.substringAfter("override fun onCapabilitiesChanged")
+-            .substringBefore("override fun onLinkPropertiesChanged")
+-        val properties = text.substringAfter("override fun onLinkPropertiesChanged")
+-            .substringBefore("override fun onLost")
+-        val request = text.substringAfter("private fun requestLink")
+-            .substringBefore("private fun maybeEmit")
+-        val emit = text.substringAfter("private fun maybeEmit(network: Network)")
+-            .substringBefore("override fun stop()")
+-        return attached.contains("synchronized(lock)") &&
+-            attached.contains("if (!running) false else") &&
+-            attached.contains("session.set(attached)") &&
+-            attached.contains("if (!accepted) { attached.close(); return }") &&
+-            publish.contains("synchronized(lock)") &&
+-            publish.contains("if (!running) false else") &&
+-            publish.contains("discoveries += publishDiscoverySession") &&
+-            publish.contains("if (!accepted) publishDiscoverySession.close()") &&
+-            subscribe.contains("synchronized(lock)") &&
+-            subscribe.contains("if (!running) false else") &&
+-            subscribe.contains("discoveries += subscribeDiscoverySession") &&
+-            subscribe.contains("if (!accepted) subscribeDiscoverySession.close()") &&
+-            discovered.contains("synchronized(lock)") &&
+-            discovered.contains("running && peers.size < 4 && peers.add(peerHandle)") &&
+-            capabilities.contains("synchronized(lock)") && capabilities.contains("if (!running) return") &&
+-            properties.contains("synchronized(lock)") && properties.contains("if (!running) return") &&
+-            request.contains("connectivity.requestNetwork(request, callback, handler)") &&
+-            request.contains("requests += callback") &&
+-            request.contains("if (!accepted) runCatching { connectivity.unregisterNetworkCallback(callback) }") &&
+-            emit.contains("synchronized(lock)") && emit.contains("if (!running) return")
+-    }
+-
+-    private fun cleanupGuarded(text: String): Boolean {
++    private fun isLifecycleGuarded(text: String): Boolean {
++        val link = text.substringAfter("private fun requestLink").substringBefore("private inline fun attempt")
++        val emit = link.substringAfter("private fun emitIfReady").substringBefore("override fun onLost")
+         val stop = text.substringAfter("override fun stop()").substringBefore("companion object")
+-        val disable = stop.indexOf("running = false")
+-        val snapshots = stop.indexOf("val snapshots = Triple(requests.toList(), discoveries.toList(), session.getAndSet(null))")
+-        val clearRequests = stop.indexOf("requests.clear()")
+-        val unregister = stop.indexOf("requestSnapshot.forEach { runCatching { connectivity.unregisterNetworkCallback(it) } }")
+-        val closeDiscoveries = stop.indexOf("discoverySnapshot.forEach { runCatching { it.close() } }")
+-        val lost = text.substringAfter("override fun onLost(network: Network)")
+-            .substringBefore("        try {\n            connectivity.requestNetwork")
+-        val lostLock = lost.indexOf("val notify = synchronized(lock) {")
+-        val knownCandidate = lost.indexOf("val knownCandidate = links.remove(network) != null")
+-        val runningAndKnown = lost.indexOf("running && knownCandidate")
+-        val deliverLost = lost.indexOf("if (notify) onLost()")
+-        val lostLockClose = if (deliverLost >= 0) lost.lastIndexOf('}', deliverLost) else -1
+-        val lostOutsideLock = lostLock >= 0 && knownCandidate > lostLock &&
+-            runningAndKnown > knownCandidate && deliverLost > runningAndKnown &&
+-            lostLockClose > runningAndKnown && lostLockClose < deliverLost &&
+-            !lost.substring(lostLock, lostLockClose).contains("onLost()")
+-        return stop.contains("synchronized(lock)") &&
+-            disable >= 0 && snapshots > disable && clearRequests > snapshots &&
+-            stop.contains("discoveries.clear()") && stop.contains("peers.clear()") && stop.contains("links.clear()") &&
+-            unregister > clearRequests && closeDiscoveries > unregister &&
+-            stop.contains("attached?.close()") && stop.contains("thread.quitSafely()") && lostOutsideLock
++        return emit.contains("if (!running || emitted) return") &&
++            emit.indexOf("emitted = true") in 0 until emit.indexOf("onLink(AwareLink") &&
++            link.contains("if (!running || request != null) return false") &&
++            link.contains("override fun onUnavailable() = fail()") &&
++            stop.indexOf("running = false") in 0 until stop.indexOf("connectivity.unregisterNetworkCallback") &&
++            stop.contains("session?.let { runCatching { it.close() } }") &&
++            stop.contains("aware?.let { runCatching { it.close() } }") &&
++            stop.contains("thread.quitSafely()")
+     }
+ 
+     @Test
+-    fun sourceGuardsSingleEmissionRunningChecksAndStopCleanup() {
+-        assertTrue(dedupGuarded(source))
+-        assertTrue(runningGuarded(source))
+-        assertTrue(cleanupGuarded(source))
++    fun onlyPublisherAdvertisesTheTcpEndpointOverWifiAware() {
++        assertTrue(usesAwareRoles(source))
++        assertFalse(usesAwareRoles(source.replace("if (!initiator) specifier.setPort", "specifier.setPort")))
++        assertFalse(usesAwareRoles(source.replace("TRANSPORT_WIFI_AWARE", "TRANSPORT_WIFI")))
+     }
+ 
+     @Test
+-    fun guardRejectsDuplicateEmissionOrMissingCandidateChangeResets() {
+-        val current = source
+-        assertFalse(dedupGuarded(current.replace("if (pending.emitted) return", "")))
+-        assertFalse(dedupGuarded(current.replace("links[network] = pending.copy(emitted = true)", "links[network] = pending")))
+-        assertFalse(dedupGuarded(current.replace(
+-            "emitted = samePeer && previous?.emitted == true",
+-            "emitted = false",
+-        )))
+-        assertFalse(dedupGuarded(current.replace(
+-            "emitted = samePeer && previous?.emitted == true",
+-            "emitted = previous?.emitted == true",
+-        )))
+-        assertFalse(dedupGuarded(current.replace(
+-            "emitted = pending.emitted && pending.own == own",
+-            "emitted = pending.emitted",
+-        )))
+-        assertFalse(dedupGuarded(current.replace("own = previous?.own", "own = null")))
+-    }
+-
+-    @Test
+-    fun guardRejectsMissingRunningChecksOrLateRequestCleanup() {
+-        val current = source
+-        assertFalse(runningGuarded(current.replace(
+-            "running && peers.size < 4 && peers.add(peerHandle)",
+-            "peers.size < 4 && peers.add(peerHandle)",
+-        )))
+-        assertFalse(runningGuarded(current.replace(
+-            "if (!running) return\n            val pending = links[network] ?: return",
+-            "val pending = links[network] ?: return",
+-        )))
+-        assertFalse(runningGuarded(current.replace(
+-            "if (!accepted) publishDiscoverySession.close()",
+-            "",
+-        )))
+-        assertFalse(runningGuarded(current.replace(
+-            "if (!accepted) runCatching { connectivity.unregisterNetworkCallback(callback) }",
+-            "",
+-        )))
+-    }
+-
+-    @Test
+-    fun guardRejectsIncompleteCleanupLateDisableOrInvalidLossDelivery() {
+-        val current = source
+-        assertFalse(cleanupGuarded(current.replace("links.clear()", "")))
+-        assertFalse(cleanupGuarded(current.replace("peers.clear()", "")))
+-        assertFalse(cleanupGuarded(current.replace("running = false\n            val snapshots", "val snapshots")))
+-        assertFalse(cleanupGuarded(current.replace(
+-            "requestSnapshot.forEach { runCatching { connectivity.unregisterNetworkCallback(it) } }",
+-            "",
+-        )))
+-        assertFalse(cleanupGuarded(current.replace("running && knownCandidate", "running")))
+-        assertFalse(cleanupGuarded(current.replace(
+-            "running && knownCandidate\n            }\n            if (notify) onLost()",
+-            "running && knownCandidate\n                .also { notify -> if (notify) onLost() }\n            }",
+-        )))
++    fun emitsOnceAndClosesResourcesWhenStopped() {
++        assertTrue(isLifecycleGuarded(source))
++        assertFalse(isLifecycleGuarded(source.replace("if (!running || emitted) return", "if (!running) return")))
++        assertFalse(isLifecycleGuarded(source.replace("connectivity.unregisterNetworkCallback(it)", "Unit")))
+     }
+ }
+--- a/ghost/android/app/src/gate/kotlin/org/ghost/app/gate/GateInstrumentation.kt
++++ b/ghost/android/app/src/gate/kotlin/org/ghost/app/gate/GateInstrumentation.kt
+@@ -99,6 +99,29 @@
+         return checkNotNull(app.channels)
+     }
+ 
++    private fun ensureGateDatabaseKey(app: GhostApp) {
++        var result: Result<Unit>? = null
++        runOnMainSync {
++            result = runCatching {
++                if (app.protectionPolicy.read() == org.ghost.identity.ProtectionPolicyStore.ReadResult.Missing) {
++                    val secrets = org.ghost.identity.DurableNoBackupSecretStore(app)
++                    check(!app.hasIdentity() && !app.rekeyPending &&
++                        secrets.read(org.ghost.storage.DatabaseKeyProvider.ENVELOPE_NAME) == null) {
++                        "a missing policy on an existing profile needs explicit recovery"
++                    }
++                    app.createDatabaseKey().fill(0)
++                } else {
++                    app.ensureDatabaseKey()
++                }
++            }
++        }
++        checkNotNull(result).getOrElse {
++            val location = it.stackTrace.firstOrNull { frame -> frame.className.startsWith("org.ghost.") }
++            throw IllegalStateException("gate database setup failed: " + it.javaClass.simpleName + "@" +
++                location?.fileName + ":" + location?.lineNumber, it)
++        }
++    }
++
+     private fun contact(): ContactId = ContactId(unhex(require(ARG_CONTACT)))
+ 
+     private fun require(name: String): String =
+@@ -387,7 +410,7 @@
+                 // and, with activate=true, after ensureDatabaseKey + activate, in the same process.
+                 out.putString("probe.before", app.gateProbe())
+                 if (arguments.getString("activate") == "true") {
+-                    app.ensureDatabaseKey()
++                    ensureGateDatabaseKey(app)
+                     // D19's bootstrap after the key exists, before the directory's first read.
+                     app.bootstrapRelayDirectory()
+                     val restored = arguments.getString("restored") == "true"
+@@ -406,7 +429,7 @@
+                 // Android refuses clipboard reads to a process without a focused window, so this
+                 // probe opens the real activity first. No payload crosses the result.
+                 app.startActivity(
+-                    android.content.Intent(app, org.ghost.app.MainActivity::class.java)
++                    android.content.Intent(app, androidx.activity.ComponentActivity::class.java)
+                         .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+                 )
+                 SystemClock.sleep(2_000L)
+@@ -713,7 +736,7 @@
+                 }
+             }
+             "invite-onboard" -> {
+-                app.ensureDatabaseKey()
++                ensureGateDatabaseKey(app)
+                 app.syncController.onAppForeground()
+                 try {
+                     val deadline = SystemClock.elapsedRealtime() + WAIT_MILLIS
+@@ -738,7 +761,7 @@
+             "onboard" -> {
+                 // Fresh local test installs only: create the database and identity, bootstrap the
+                 // directory, activate DM and set the test PIN through the real gateway.
+-                app.ensureDatabaseKey()
++                ensureGateDatabaseKey(app)
+                 if (!app.identityManager.hasIdentity()) {
+                     val created = app.identityManager.create(
+                         org.ghost.identity.IdentityManager.Activation.Genesis(policyAcknowledged = true),
+@@ -746,12 +769,19 @@
+                     created.root.zeroize()
+                 }
+                 app.bootstrapRelayDirectory()
+-                val deadline = SystemClock.elapsedRealtime() + WAIT_MILLIS
++                val warmup = arguments.getString("onlineWarmup") == "true"
++                val deadline = SystemClock.elapsedRealtime() + if (warmup) 180_000L else WAIT_MILLIS
+                 var activation: String? = null
+-                while (SystemClock.elapsedRealtime() < deadline) {
+-                    activation = app.messagingWiring.activate(restored = false)?.name
+-                    if (activation != null) break
+-                    SystemClock.sleep(POLL_MILLIS)
++                if (warmup) app.syncController.onAppForeground()
++                try {
++                    while (SystemClock.elapsedRealtime() < deadline) {
++                        activation = app.messagingWiring.activate(restored = false)?.name
++                        if (activation != null && (!warmup || activation != "SYNC_PENDING")) break
++                        SystemClock.sleep(if (warmup) 1_000 else POLL_MILLIS)
++                    }
++                    if (warmup) out.putString("onboard.sync", app.syncController.status().toString())
++                } finally {
++                    if (warmup) app.syncController.onAppBackground()
+                 }
+                 val pin = (arguments.getString("pin") ?: "24681357").toCharArray()
+                 require(pin.size in 8..16 && pin.all { it.isDigit() }) { "the test PIN needs 8-16 digits" }
+@@ -998,7 +1028,7 @@
+                 // fresh (the update facade opens the database only once a key exists), then the
+                 // identity + the K20 activation hook. Polls: the database opens on the sync
+                 // runtime's thread, which the first open's pass may still be migrating.
+-                app.ensureDatabaseKey()
++                ensureGateDatabaseKey(app)
+                 val restored = arguments.getString("restored") == "true"
+                 val deadline = SystemClock.elapsedRealtime() + WAIT_MILLIS
+                 var result: String? = null
+@@ -1135,7 +1165,7 @@
+                 out.putString("result", if (accepted) "PASSED" else "REFUSED")
+                 out.putString("state", app.localMesh.state.name)
+                 if (!accepted) {
+-                    val radio = org.ghost.transport.local.WifiAwareAdapter(app, {}, {})
++                    val radio = org.ghost.transport.local.WifiAwareAdapter(app, true, {}, {})
+                     val diagnostic = runCatching { radio.startDiscovery(ByteArray(16) { 1 }) }
+                     out.putString("radio.diagnostic", diagnostic.exceptionOrNull()?.let {
+                         "${it.javaClass.simpleName}:${it.message}"
+@@ -1143,9 +1173,12 @@
+                     radio.stop()
+                 }
+             }
++            "mesh-text-session" -> meshTextSession(app, out)
++            "mesh-radio-session" -> meshRadioSession(app, out)
+             "mesh-call-session" -> {
+                 messaging(app)
+                 val requiredPermissions = buildList {
++                    if (android.os.Build.VERSION.SDK_INT >= 37) add("android.permission.ACCESS_LOCAL_NETWORK")
+                     if (android.os.Build.VERSION.SDK_INT >= 33) add(android.Manifest.permission.NEARBY_WIFI_DEVICES)
+                     add(android.Manifest.permission.ACCESS_FINE_LOCATION)
+                     add(android.Manifest.permission.RECORD_AUDIO)
+@@ -1251,6 +1284,134 @@
+             }
+             "mesh-crypto" -> out.putString("result", meshCryptoSelfTest(out))
+             else -> throw IllegalArgumentException("unknown command")
++        }
++    }
++
++    /** Radio and TCP only. No DM fixtures or contact admission are exercised here. */
++    private fun meshRadioSession(app: GhostApp, out: Bundle) {
++        val role = require("role")
++        require(role == "first" || role == "reply")
++        val tag = unhex(require("tag"))
++        require(tag.size == 16)
++        val activity = startActivitySync(android.content.Intent(app, androidx.activity.ComponentActivity::class.java)
++            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
++        val ready = java.util.concurrent.CountDownLatch(1)
++        val candidate = java.util.concurrent.atomic.AtomicReference<org.ghost.transport.local.AwareLink>()
++        val adapter = org.ghost.transport.local.WifiAwareAdapter(app, role == "first", {
++            candidate.set(it)
++            ready.countDown()
++        }, { ready.countDown() })
++        try {
++            check((app.getSystemService(android.net.ConnectivityManager::class.java)?.activeNetwork) == null) {
++                "test requires no default network"
++            }
++            adapter.startDiscovery(tag)
++            check(ready.await(30, java.util.concurrent.TimeUnit.SECONDS)) { "no Wi-Fi Aware callback" }
++            val path = checkNotNull(candidate.get()) { "Wi-Fi Aware data path was refused" }
++            out.putString("dataPath", "AVAILABLE")
++            fun addressDigest(address: java.net.InetAddress): String =
++                OrderDigests.hex(java.security.MessageDigest.getInstance("SHA-256").digest(address.address)).take(12)
++            val roleTag = "role=" + role
++            android.util.Log.i("GhostMeshProbe", roleTag + " path own=" + addressDigest(path.ownAddress) +
++                " peer=" + addressDigest(path.peer.address))
++            val authorizer = org.ghost.transport.local.EndpointAuthorizer { network, endpoint ->
++                network == path.network && endpoint == path.peer
++            }
++            if (role == "first") {
++                SystemClock.sleep(1_500)
++                android.util.Log.i("GhostMeshProbe", roleTag + " TCP connect")
++                org.ghost.transport.local.LocalLink.connect(path.network, path.peer, authorizer).use {
++                    out.putString("tcp", "CONNECTED")
++                    SystemClock.sleep(1_000)
++                }
++            } else {
++                org.ghost.transport.local.LocalListener.bind(path.network, path.ownAddress, path.peer, authorizer,
++                    org.ghost.transport.local.WifiAwareAdapter.AWARE_TCP_PORT).use { listener ->
++                    android.util.Log.i("GhostMeshProbe", roleTag + " TCP listen")
++                    val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
++                    try {
++                        worker.submit<org.ghost.transport.local.LocalLink> { listener.accept() }
++                            .get(20, java.util.concurrent.TimeUnit.SECONDS).use {
++                                out.putString("tcp", "ACCEPTED")
++                            }
++                    } finally {
++                        worker.shutdownNow()
++                    }
++                }
++            }
++            out.putString("result", "PASSED")
++        } catch (e: java.io.IOException) {
++            throw IllegalStateException("TCP " + e.javaClass.simpleName, e)
++        } catch (e: java.util.concurrent.TimeoutException) {
++            throw IllegalStateException("TCP accept timed out", e)
++        } catch (e: java.util.concurrent.ExecutionException) {
++            throw IllegalStateException("TCP accept failed: " + e.cause?.javaClass?.simpleName, e)
++        } catch (e: android.system.ErrnoException) {
++            throw IllegalStateException("TCP bind failed with errno " + e.errno, e)
++        } finally {
++            tag.fill(0)
++            adapter.stop()
++            runOnMainSync { activity.finish() }
++        }
++    }
++
++    /** Exercises normal DM send/read with an authenticated, foreground-only local session. */
++    private fun meshTextSession(app: GhostApp, out: Bundle) {
++        val role = require("role")
++        require(role == "first" || role == "reply")
++        val tag = require("tag")
++        require(tag.matches(Regex("[0-9a-f]{16}")))
++        val activity = startActivitySync(android.content.Intent(app, org.ghost.app.MainActivity::class.java)
++            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
++        val id = contact()
++        val messaging = messaging(app)
++        val local = app.localMesh
++        val now = System.currentTimeMillis() / 1_000L
++        val rendezvous = checkNotNull(app.meshDevices.rendezvous(unhex(require(ARG_CONTACT)), now)) {
++            "verified pair needs two current mesh grants"
++        }
++        fun await(condition: () -> Boolean): Boolean {
++            val deadline = SystemClock.elapsedRealtime() + 40_000L
++            while (SystemClock.elapsedRealtime() < deadline) {
++                if (condition()) return true
++                SystemClock.sleep(250)
++            }
++            return false
++        }
++        try {
++            check(local.setPolicy(org.ghost.mesh.store.MeshPolicy(
++                org.ghost.mesh.store.MeshPolicy.Mode.LOCAL_ONLY, false, false, now, clockTrusted = true)))
++            check(local.start(unhex(require(ARG_CONTACT)), rendezvous)) { "local radio refused: " + local.state }
++            val connected = await { local.state == org.ghost.app.LocalMeshService.State.CONNECTED }
++            out.putString("link", local.state.name)
++            check(connected) { "mesh link did not reach CONNECTED" }
++            val outgoing = "ghost offline " + tag + " " + role
++            val incoming = "ghost offline " + tag + if (role == "first") " reply" else " first"
++            fun matching(text: String, sent: Boolean) = messaging.conversation(id, 32, null)
++                .filter { it.outgoing == sent && it.text == text }
++            fun send() {
++                val result = messaging.send(id, outgoing, null)
++                out.putString("send", result.name)
++                check(result == org.ghost.messaging.api.SendResult.QUEUED) { "DM send was refused" }
++            }
++            if (role == "first") send()
++            check(await { matching(incoming, false).isNotEmpty() }) { "incoming DM timed out" }
++            val copies = matching(incoming, false).size
++            out.putInt("incoming.copies", copies)
++            check(copies == 1) { "incoming DM was duplicated" }
++            if (role == "reply") send()
++            val delivered = await {
++                matching(outgoing, true).singleOrNull()?.state == org.ghost.messaging.api.MessageState.SENT
++            }
++            out.putBoolean("outgoing.sent", delivered)
++            check(delivered) { "outgoing DM did not reach SENT" }
++            out.putString("result", "PASSED")
++            // Give the peer's poll time to see its already committed result before closing our link.
++            SystemClock.sleep(1_000)
++        } finally {
++            rendezvous.fill(0)
++            local.stop()
++            runOnMainSync { activity.finish() }
+         }
+     }
+ 
+--- a/ghost/android/app/src/main/kotlin/org/ghost/app/ui/AppNav.kt
++++ b/ghost/android/app/src/main/kotlin/org/ghost/app/ui/AppNav.kt
+@@ -480,6 +480,7 @@
+     val activity = androidx.compose.ui.platform.LocalContext.current as? org.ghost.app.MainActivity
+     val permissions = remember {
+         buildList {
++            if (android.os.Build.VERSION.SDK_INT >= 37) add("android.permission.ACCESS_LOCAL_NETWORK")
+             if (android.os.Build.VERSION.SDK_INT >= 33) add(android.Manifest.permission.NEARBY_WIFI_DEVICES)
+             add(android.Manifest.permission.ACCESS_FINE_LOCATION)
+         }.toTypedArray()

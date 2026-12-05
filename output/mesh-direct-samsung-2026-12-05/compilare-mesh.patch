@@ -1,0 +1,73 @@
+--- a/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/MeshHelloWire.kt
++++ b/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/MeshHelloWire.kt
+@@ -24,7 +24,7 @@
+         DataOutputStream(out).use { data ->
+             data.writeByte(FORMAT_VERSION)
+             data.writeByte(versions.size)
+-            versions.forEach(data::writeIntFromUnsigned)
++            versions.forEach { data.writeInt(it.toInt()) }
+         }
+         return out.toByteArray()
+     }
+@@ -66,6 +66,5 @@
+             return selected
+         }
+ 
+-        private fun DataOutputStream.writeIntFromUnsigned(value: Long) = writeInt(value.toInt())
+     }
+ }
+--- a/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/MeshLinkSession.kt
++++ b/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/MeshLinkSession.kt
+@@ -76,7 +76,7 @@
+     fun sendFrame(frame: MeshFrame) {
+         check(!terminated.get()) { "mesh session is closed" }
+         try {
+-            resourceGate.readLock.withLock {
++            resourceGate.readLock().withLock {
+                 check(!terminated.get()) { "mesh session is closed" }
+                 val id = ByteArray(16).also(random::nextBytes)
+                 MeshFragmentation.split(frame, id).forEach { sendEncrypted(it.encode()) }
+@@ -91,7 +91,7 @@
+ 
+     fun receiveFrame(): MeshFrame {
+         check(!terminated.get()) { "mesh session is closed" }
+-        return resourceGate.readLock.withLock {
++        return resourceGate.readLock().withLock {
+             check(!terminated.get()) { "mesh session is closed" }
+             while (true) {
+                 val encrypted = LocalPackets.read(link)
+@@ -145,7 +145,7 @@
+     /** Close the link to unblock native I/O, then wait for active calls before releasing resources. */
+     fun abort() {
+         interrupt()
+-        resourceGate.writeLock.withLock { closeResources() }
++        resourceGate.writeLock().withLock { closeResources() }
+     }
+ 
+     companion object {
+--- a/ghost/android/mesh-store/src/main/kotlin/org/ghost/mesh/store/MeshStore.kt
++++ b/ghost/android/mesh-store/src/main/kotlin/org/ghost/mesh/store/MeshStore.kt
+@@ -104,17 +104,17 @@
+     /** Installed by the one production service; mutation invalidates before waiting for the write lease. */
+     @Volatile var invalidateAcks: () -> Unit = {}
+ 
+-    fun <T> withAckLease(block: () -> T): T = ackGate.readLock.withLock(block)
++    fun <T> withAckLease(block: () -> T): T = ackGate.readLock().withLock(block)
+ 
+     /** After invalidation/abort, no deposit/admission or native emit remains in flight when this returns. */
+-    fun awaitAckQuiescence() = ackGate.writeLock.withLock { Unit }
++    fun awaitAckQuiescence() = ackGate.writeLock().withLock { Unit }
+ 
+     private fun <T> invalidatingWrite(block: () -> T): T {
+         invalidateAcks()
+-        return ackGate.writeLock.withLock(block)
+-    }
+-
+-    private fun <T> grantStateWrite(block: () -> T): T = ackGate.writeLock.withLock(block)
++        return ackGate.writeLock().withLock(block)
++    }
++
++    private fun <T> grantStateWrite(block: () -> T): T = ackGate.writeLock().withLock(block)
+ 
+     fun policy(sql: SqlExecutor): MeshPolicy {
+         var result: MeshPolicy? = null

@@ -1,0 +1,200 @@
+--- a/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/OwnerSteps.kt
++++ b/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/OwnerSteps.kt
+@@ -755,6 +755,52 @@
+         }
+     }
+ 
++    /**
++     * The owner must register FETCH before a new profile can list its own bundle. Queue that work
++     * through the same redeemed namespace and registration lane used after activation.
++     */
++    internal fun prepareOwnBundleRead(own: DmSessions.OwnCard, slots: List<EsSlot>, now: Long): Boolean {
++        val namespace = NamespaceId(own.bundleNamespace)
++        val week = DmTime.week(now)
++        val work = ArrayList<Pair<SlotVerifiers, ByteArray>>(slots.size)
++        try {
++            for (slot in slots) {
++                val secrets = crypto.ownSecrets(cardIndex, slot.slot) ?: return false
++                try {
++                    val verifier = CredentialV3.verifier(
++                        CredentialV3.Kind.FETCH, slot.slot, own.bundleNamespace, secrets.fetch,
++                    )
++                    val credential = CredentialV3.credential(
++                        CredentialV3.Kind.FETCH, slot.slot, own.bundleNamespace, secrets.fetch,
++                    )
++                    work += SlotVerifiers(slot, mapOf(KeyKind.FETCH to verifier)) to credential
++                } finally {
++                    secrets.clear()
++                }
++            }
++
++            database.transaction { tx ->
++                sync.namespaces.register(tx, namespace, Consumer.PREKEYS, slots.map { it.relay }.toSet(), listen = true)
++                for ((verifiers, credential) in work) {
++                    val relay = verifiers.slot.relay
++                    keepRows(tx, verifiers, namespace, week)
++                    when (readCredentialAction(tx, relay, namespace, week, now)) {
++                        ReadCredential.LEAVE -> continue
++                        ReadCredential.HEAL_AND_PUT -> sync.registrations.rearm(tx, relay, namespace, week)
++                        ReadCredential.PUT -> Unit
++                    }
++                    sync.capabilities.put(
++                        tx, relay, namespace, CapabilityKind.READ, credential,
++                        DmTime.ceilHour(now) + EstablishmentSteps.FETCH_CREDENTIAL_LIFETIME_SECONDS,
++                    )
++                }
++            }
++            return true
++        } finally {
++            work.forEach { (_, credential) -> credential.fill(0) }
++        }
++    }
++
+     /** Every row one relay must hold for [ns] this pass: each period × each kind. */
+     private fun keepRows(tx: SyncTransaction, verifiers: SlotVerifiers, ns: NamespaceId, week: Long): Boolean {
+         var changed = false
+--- a/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/OwnBundleActivation.kt
++++ b/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/OwnBundleActivation.kt
+@@ -1,11 +1,8 @@
+ package org.ghost.messaging.engine
+ 
+-import org.ghost.crypto.bridge.CredentialV3
+ import org.ghost.messaging.port.DmClock
+ import org.ghost.messaging.port.DmCrypto
+-import org.ghost.sync.api.CapabilityKind
+-import org.ghost.sync.api.CapabilitySource
+-import org.ghost.sync.api.Consumer
++import org.ghost.sync.api.Inbox
+ import org.ghost.sync.api.NamespaceId
+ import org.ghost.sync.store.StoreLimits
+ 
+@@ -25,21 +22,14 @@
+  * commits the new bundle. It does not erase PREKEYS tombstones.
+  */
+ internal class OwnBundleActivation(
+-    private val database: org.ghost.sync.api.SyncDatabase,
+     private val steps: OwnerSteps,
+-    private val sync: SyncPorts,
++    private val inbox: Inbox,
+     private val crypto: DmCrypto,
+     private val relays: RelaySetResolver,
+     private val ranks: OwnBundleRank,
+     private val clock: DmClock,
+     private val cardIndex: Int = 0,
+ ) {
+-    class SyncPorts(
+-        val namespaces: org.ghost.sync.api.Namespaces,
+-        val capabilities: org.ghost.sync.api.Capabilities,
+-        val inbox: org.ghost.sync.api.Inbox,
+-    )
+-
+     private var windowOpenedMono: Long? = null
+ 
+     fun activate(restored: Boolean): OwnerSteps.Result {
+@@ -56,50 +46,13 @@
+         val opened = windowOpenedMono ?: clock.monotonicMillis().also { windowOpenedMono = it }
+         val namespace = NamespaceId(own.bundleNamespace)
+ 
+-        // Mint every credential before opening the transaction: a native refusal must not commit a
+-        // half-prepared namespace. The FETCH wire credential occupies sync's READ slot, exactly as
+-        // EST-START installs a contact's bundle-fetch credential.
+-        val credentials = LinkedHashMap<Long, ByteArray>()
+-        for (slot in set) {
+-            val secrets = crypto.ownSecrets(cardIndex, slot.slot)
+-                ?: return OwnerSteps.Result.CRYPTO_UNAVAILABLE
+-            credentials[slot.relay.value] = try {
+-                CredentialV3.credential(
+-                    CredentialV3.Kind.FETCH,
+-                    slot.slot,
+-                    own.bundleNamespace,
+-                    secrets.fetch,
+-                )
+-            } finally {
+-                secrets.clear()
+-            }
+-        }
+-        database.transaction { tx ->
+-            sync.namespaces.register(
+-                tx,
+-                namespace,
+-                Consumer.PREKEYS,
+-                set.map { it.relay }.toSet(),
+-                listen = true,
+-                capabilitySource = CapabilitySource.LOCAL,
+-            )
+-            for (slot in set) {
+-                sync.capabilities.put(
+-                    tx,
+-                    slot.relay,
+-                    namespace,
+-                    CapabilityKind.READ,
+-                    credentials.getValue(slot.relay.value),
+-                    DmTime.ceilHour(now) + EstablishmentSteps.FETCH_CREDENTIAL_LIFETIME_SECONDS,
+-                )
+-            }
+-        }
++        if (!steps.prepareOwnBundleRead(own, set, now)) return OwnerSteps.Result.CRYPTO_UNAVAILABLE
+ 
+-        val tails = sync.inbox.listingTails(namespace)
++        val tails = inbox.listingTails(namespace)
+         for (slot in set) {
+             if ((tails[slot.relay] ?: Long.MIN_VALUE) < opened) return OwnerSteps.Result.SYNC_PENDING
+         }
+-        val blobs = sync.inbox.peek(namespace, StoreLimits.FETCHED_CAP)
++        val blobs = inbox.peek(namespace, StoreLimits.FETCHED_CAP)
+         val rank = ranks.rank(cardIndex, blobs) ?: return OwnerSteps.Result.CRYPTO_UNAVAILABLE
+         val result = steps.activate(restored = restored, offScheduleRank = rank)
+         if (result == OwnerSteps.Result.DONE || result == OwnerSteps.Result.UNCHANGED) {
+--- a/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/MessagingRuntime.kt
++++ b/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/MessagingRuntime.kt
+@@ -106,9 +106,8 @@
+         esSlots = esSlots,
+     )
+     private val activation = OwnBundleActivation(
+-        database = database,
+         steps = steps,
+-        sync = OwnBundleActivation.SyncPorts(stores.namespaces, stores.capabilities, stores.inbox),
++        inbox = stores.inbox,
+         crypto = crypto,
+         relays = relayResolver,
+         ranks = OwnBundleRank(crypto, envelopes, clock),
+--- a/ghost/android/messaging/src/test/kotlin/org/ghost/messaging/MessagingRuntimeTest.kt
++++ b/ghost/android/messaging/src/test/kotlin/org/ghost/messaging/MessagingRuntimeTest.kt
+@@ -474,6 +474,37 @@
+     }
+ 
+     @Test
++    fun activationQueuesTheOwnersFetchRegistrationsBeforePublishing() {
++        runtime.unlock(::root)
++        assertEquals(ActivationOutcome.SYNC_PENDING, runtime.messaging.onActivated())
++        val relays = ownBundleRelays()
++        assertTrue(relays.isNotEmpty())
++        val namespace = ownBundleNamespace()
++        val week = org.ghost.messaging.engine.DmTime.week(clock.nowEpochSeconds())
++
++        fun pendingFetchRelays(): List<Long> {
++            val result = mutableListOf<Long>()
++            sql.query(
++                "SELECT relay_id FROM relay_key_registration " +
++                    "WHERE namespace_id = ? AND period_id = ? AND kind = 'fetch' AND state = 'pending' ORDER BY relay_id",
++                listOf(namespace.toByteArray(), week),
++            ) { result += it.long(0) }
++            return result
++        }
++
++        assertEquals(relays.map { it.value }, pendingFetchRelays())
++        val work = stores.capabilities.needed().filter {
++            it.namespace == namespace && it.kind == org.ghost.sync.api.CapabilityKind.WRITE
++        }
++        assertEquals(relays.toSet(), work.map { it.relay }.toSet())
++        assertTrue(work.all { it.source == org.ghost.sync.api.CapabilitySource.REDEEM })
++        assertEquals(ActivationOutcome.SYNC_PENDING, runtime.messaging.onActivated())
++        assertEquals(relays.map { it.value }, pendingFetchRelays())
++        assertFalse(dmSelfExists())
++        assertEquals(0, bundleOps())
++    }
++
++    @Test
+     fun aMissingOwnBundleTailBlocksPublicationUntilALaterRetry() {
+         runtime.unlock(::root)
+         assertEquals(ActivationOutcome.SYNC_PENDING, runtime.messaging.onActivated())
