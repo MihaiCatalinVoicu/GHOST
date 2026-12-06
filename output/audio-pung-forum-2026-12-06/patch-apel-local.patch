@@ -1,0 +1,1362 @@
+diff --git a/ghost/android/app/build.gradle.kts b/ghost/android/app/build.gradle.kts
+--- a/ghost/android/app/build.gradle.kts
++++ b/ghost/android/app/build.gradle.kts
+@@ -39,6 +39,7 @@
+         versionName = "0.1.0-devpreview"
+         buildConfigField("String", "SOURCE_COMMIT", "\"$sourceCommit\"")
+         buildConfigField("Boolean", "SOURCE_DIRTY", sourceDirty.toString())
++        buildConfigField("boolean", "LAB_NOISE_AUDIO", "false")
+         // The Tor core (libghost_client_net.so) is built for these ABIs only (ADR-19). Other devices
+         // get INSTALL_FAILED_NO_MATCHING_ABIS at install time instead of a crash at first use.
+         ndk {
+@@ -83,6 +84,8 @@
+         create("gate") {
+             initWith(getByName("debug"))
+             applicationIdSuffix = ".gate"
++            buildConfigField("boolean", "LAB_NOISE_AUDIO",
++                (providers.gradleProperty("ghost.lab.noiseAudio").orNull == "true").toString())
+             matchingFallbacks += listOf("debug")
+             signingConfig = signingConfigs.getByName("debug")
+         }
+diff --git a/ghost/android/app/src/main/kotlin/org/ghost/app/ui/AppNav.kt b/ghost/android/app/src/main/kotlin/org/ghost/app/ui/AppNav.kt
+--- a/ghost/android/app/src/main/kotlin/org/ghost/app/ui/AppNav.kt
++++ b/ghost/android/app/src/main/kotlin/org/ghost/app/ui/AppNav.kt
+@@ -479,7 +479,7 @@
+ @Composable
+ private fun MeshAppRoute(app: GhostApp, dm: org.ghost.ui.gateway.DmGateway, backStack: BackStack) {
+     val model = remember { MeshModel(MeshGatewayAdapter(app, dm)) }
+-    val activity = androidx.compose.ui.platform.LocalContext.current as? org.ghost.app.MainActivity
++    val activity = androidx.activity.compose.LocalActivityResultRegistryOwner.current as? org.ghost.app.MainActivity
+     val permissions = remember {
+         buildList {
+             if (android.os.Build.VERSION.SDK_INT >= 37) add("android.permission.ACCESS_LOCAL_NETWORK")
+diff --git a/ghost/android/app/src/lab/kotlin/org/ghost/app/LocalMeshService.kt b/ghost/android/app/src/lab/kotlin/org/ghost/app/LocalMeshService.kt
+--- a/ghost/android/app/src/lab/kotlin/org/ghost/app/LocalMeshService.kt
++++ b/ghost/android/app/src/lab/kotlin/org/ghost/app/LocalMeshService.kt
+@@ -6,6 +6,8 @@
+ import android.os.Build
+ import android.os.SystemClock
+ import org.ghost.calls.local.LocalCallCoordinator
++import org.ghost.calls.local.LabNoiseCallCoordinator
++import org.ghost.calls.local.MeshCallController
+ import org.ghost.crypto.bridge.MeshCrypto
+ import org.ghost.mesh.store.MeshPolicy
+ import org.ghost.mesh.store.MeshStore
+@@ -157,7 +159,7 @@
+ 
+     private class PendingDelivery(val innerId: ByteArray, val grantId: ByteArray)
+     private val pendingDeliveries = java.util.concurrent.ConcurrentHashMap<String, PendingDelivery>()
+-    @Volatile private var call: LocalCallCoordinator? = null
++    @Volatile private var call: MeshCallController? = null
+     @Volatile var callState: LocalCallCoordinator.State = LocalCallCoordinator.State.IDLE
+         private set
+ 
+@@ -343,8 +345,15 @@
+                 liveContactId = contactId.copyOf()
+                 live.set(established)
+                 state = State.CONNECTED
+-                call = LocalCallCoordinator(context, established, candidate, ownDevice.public, peer, now) {
+-                    callState = it
++                callState = LocalCallCoordinator.State.IDLE
++                call = if (BuildConfig.LAB_NOISE_AUDIO) {
++                    LabNoiseCallCoordinator(context, established, ownDevice.public, peer, now, authorized = {
++                        localCallAuthorized(established, contactId, ownDevice.public, peer)
++                    }, onState = { callState = it }, evidence = {
++                        android.util.Log.i("GhostLabAudio", "$it uptime_ms=${SystemClock.elapsedRealtime()}")
++                    })
++                } else {
++                    LocalCallCoordinator(context, established, candidate, ownDevice.public, peer, now) { callState = it }
+                 }
+                 executor.execute { receiveLoop(established, contactId, ownDevice, peer) }
+                 receivePublished = true
+@@ -384,13 +393,32 @@
+             expected.issuerDevice.contentEquals(peer.deviceId) && expected.recipientDevice.contentEquals(own.public.deviceId)
+     }
+ 
++    private fun localCallAuthorized(session: MeshLinkSession, contactId: ByteArray, own: MeshDevice, peer: MeshDevice): Boolean {
++        if (live.get() !== session || state != State.CONNECTED) return false
++        val sql = database() ?: return false
++        val policy = store.policy(sql)
++        if (policy.mode != MeshPolicy.Mode.LOCAL_ONLY || policy.gateway || !policy.clockTrusted) return false
++        val bound = book.peer(contactId) ?: return false
++        if (!bound.deviceId.contentEquals(peer.deviceId)) return false
++        val at = now()
++        return book.grant(sql, own.deviceId, peer.deviceId, at)?.operation == MeshGrantData.Operation.COMMUNICATE &&
++            book.grant(sql, peer.deviceId, own.deviceId, at)?.operation == MeshGrantData.Operation.COMMUNICATE
++    }
++
+     private fun sendLoop(session: MeshLinkSession, contactId: ByteArray, own: MeshOwnDevice, peer: MeshDevice) {
+         val sent = HashSet<String>()
+         try {
+             val sql = database() ?: return
+             val directGrant = book.grant(sql, own.public.deviceId, peer.deviceId, now())
+             val includeMedia = directGrant?.operation == MeshGrantData.Operation.COMMUNICATE && directGrant.scope.size == 3
++            var nextPing = SystemClock.elapsedRealtime() + 5_000
+             while (live.get() === session && state == State.CONNECTED) {
++                val elapsed = SystemClock.elapsedRealtime()
++                if (elapsed >= nextPing) {
++                    // Keep the authenticated link open while the contact decides to take a call.
++                    session.sendFrame(MeshFrame(MeshFrame.Type.PING, ByteArray(0)))
++                    nextPing = elapsed + 5_000
++                }
+                 messaging.localPending(contactId, includeMedia = includeMedia).forEach { envelope ->
+                     val grant = directGrant ?: return@forEach
+                     if (live.get() !== session || !grant.permits(envelope.namespace.toByteArray())) return@forEach
+@@ -496,6 +524,11 @@
+                 if (frame.type == MeshFrame.Type.OBJECT) receiveObject(frame, contactId, own, peer, sql)
+                 if (frame.type == MeshFrame.Type.GRANT_REVOKE) receiveGrantRevocation(frame, session, own, peer, sql)
+                 if (frame.type == MeshFrame.Type.CALL_SIGNAL) call?.onFrame(frame)
++                if (frame.type == MeshFrame.Type.LAB_CALL_CONTROL || frame.type == MeshFrame.Type.LAB_CALL_AUDIO) {
++                    try {
++                        if (BuildConfig.LAB_NOISE_AUDIO) call?.onFrame(frame)
++                    } finally { frame.payload.fill(0) }
++                }
+                 if (frame.type == MeshFrame.Type.CUSTODY_ACK) receiveCustodyAck(frame, own, peer)
+                 if (frame.type == MeshFrame.Type.DELIVERY_ACK) receiveDeliveryAck(frame, contactId, own, peer)
+             }
+@@ -780,10 +813,12 @@
+         val pending = pendingHandshakes.values.toList()
+         pendingHandshakes.clear()
+         pending.forEach { it.close() }
+-        live.getAndSet(null)?.let { runCatching { it.abort() } }
++        val current = live.getAndSet(null)
++        current?.interrupt()
+         liveContactId = null
+         call?.close()
+         call = null
++        current?.let { runCatching { it.abort() } }
+         pendingDeliveries.clear()
+         controller?.stop()
+         controller = null
+diff --git a/ghost/android/local-calls/src/main/kotlin/org/ghost/calls/local/CallSignal.kt b/ghost/android/local-calls/src/main/kotlin/org/ghost/calls/local/CallSignal.kt
+--- a/ghost/android/local-calls/src/main/kotlin/org/ghost/calls/local/CallSignal.kt
++++ b/ghost/android/local-calls/src/main/kotlin/org/ghost/calls/local/CallSignal.kt
+@@ -12,6 +12,7 @@
+     val nonce: ByteArray,
+     val expiry: Long,
+     val role: Role,
++    /** Sending device, checked against the authenticated peer of the enclosing session. */
+     val device: ByteArray,
+     sdpHash: ByteArray,
+     fingerprint: ByteArray,
+@@ -46,10 +47,12 @@
+             require(raw.size >= 173)
+             val input = DataInputStream(ByteArrayInputStream(raw))
+             require(input.readUnsignedByte() == 1)
+-            val type = Type.entries.firstOrNull { it.wire == input.readUnsignedByte() } ?: throw IllegalArgumentException("call type")
++            val typeCode = input.readUnsignedByte()
++            val type = Type.entries.firstOrNull { it.wire == typeCode } ?: throw IllegalArgumentException("call type")
+             fun bytes(count: Int) = ByteArray(count).also(input::readFully)
+             val callId = bytes(16); val nonce = bytes(16); val expiry = input.readLong()
+-            val role = Role.entries.firstOrNull { it.wire == input.readUnsignedByte() } ?: throw IllegalArgumentException("call role")
++            val roleCode = input.readUnsignedByte()
++            val role = Role.entries.firstOrNull { it.wire == roleCode } ?: throw IllegalArgumentException("call role")
+             val device = bytes(32); val hash = bytes(32); val fingerprint = bytes(32); val candidates = bytes(32)
+             val body = String(bytes(input.readUnsignedShort()), Charsets.UTF_8)
+             require(input.read() == -1)
+diff --git a/ghost/android/local-calls/src/main/kotlin/org/ghost/calls/local/LocalCallCoordinator.kt b/ghost/android/local-calls/src/main/kotlin/org/ghost/calls/local/LocalCallCoordinator.kt
+--- a/ghost/android/local-calls/src/main/kotlin/org/ghost/calls/local/LocalCallCoordinator.kt
++++ b/ghost/android/local-calls/src/main/kotlin/org/ghost/calls/local/LocalCallCoordinator.kt
+@@ -1,12 +1,23 @@
+ package org.ghost.calls.local
+ 
+ import android.content.Context
++import android.os.Handler
++import android.os.Looper
+ import org.ghost.transport.local.AwareLink
+ import org.ghost.transport.local.MeshDevice
+ import org.ghost.transport.local.MeshFrame
+ import org.ghost.transport.local.MeshLinkSession
+ import java.security.MessageDigest
+ import java.security.SecureRandom
++
++interface MeshCallController : AutoCloseable {
++    fun start(): Boolean
++    fun accept(): Boolean
++    fun onFrame(frame: MeshFrame)
++    fun refuse()
++    fun hangup()
++    fun setMuted(value: Boolean)
++}
+ 
+ /** WebRTC offer/answer over the authenticated MESH link, with explicit accept and no persistence. */
+ class LocalCallCoordinator(
+@@ -17,10 +28,12 @@
+     private val peer: MeshDevice,
+     private val now: () -> Long,
+     private val onState: (State) -> Unit,
+-) : AutoCloseable {
++) : MeshCallController {
+     enum class State { IDLE, OUTGOING, INCOMING, CONNECTING, ACTIVE, ENDED }
+     private val random = SecureRandom()
+-    private var machine = LocalCallStateMachine()
++    private val callbacks = Handler(Looper.getMainLooper())
++    private val machine = LocalCallStateMachine()
++    private var engineGeneration = 0L
+     private var engine: WebRtcLocalCall? = null
+     private var offer: CallSignal? = null
+     private var role = CallSignal.Role.CALLER
+@@ -28,8 +41,8 @@
+     var state = State.IDLE; private set
+ 
+     @Synchronized
+-    fun start(): Boolean {
+-        if (state == State.ENDED) machine.resetForNewCall()
++    override fun start(): Boolean {
++        resetEndedCall()
+         if (state != State.IDLE || machine.state != LocalCallStateMachine.State.IDLE) return false
+         return runCatching {
+             role = CallSignal.Role.CALLER
+@@ -37,17 +50,17 @@
+             val nonce = ByteArray(16).also(random::nextBytes)
+             engine = newEngine()
+             val sdp = engine?.createOffer(link.ownAddress.hostAddress) ?: error("RTC offer unavailable")
+-            val signal = mediaSignal(CallSignal.Type.OFFER, CallSignal.Role.CALLER, callId, nonce, sdp, peer.deviceId)
++            val signal = mediaSignal(CallSignal.Type.OFFER, CallSignal.Role.CALLER, callId, nonce, sdp)
+             if (!machine.offer(signal, now())) return false
+             offer = signal
+             session.sendFrame(MeshFrame(MeshFrame.Type.CALL_SIGNAL, signal.encode()))
+             setState(State.OUTGOING)
+             true
+-        }.getOrElse { cleanup(); false }
+-    }
+-
+-    @Synchronized
+-    fun onFrame(frame: MeshFrame) {
++        }.getOrElse { machine.end(); cleanup(); setState(State.ENDED); false }
++    }
++
++    @Synchronized
++    override fun onFrame(frame: MeshFrame) {
+         if (frame.type != MeshFrame.Type.CALL_SIGNAL) return
+         runCatching {
+             val signal = CallSignal.parse(frame.payload)
+@@ -63,7 +76,9 @@
+     }
+ 
+     private fun receiveOffer(signal: CallSignal) {
+-        if (!validMedia(signal) || !machine.offer(signal, now())) return
++        if (!validMedia(signal)) return
++        resetEndedCall()
++        if (!machine.offer(signal, now())) return
+         offer = signal
+         role = CallSignal.Role.CALLEE
+         setState(State.INCOMING)
+@@ -77,7 +92,7 @@
+ 
+     /** Explicit user acceptance. Only now does the callee create WebRTC and open the microphone. */
+     @Synchronized
+-    fun accept(): Boolean {
++    override fun accept(): Boolean {
+         val incoming = offer ?: return false
+         if (state != State.INCOMING) return false
+         return runCatching {
+@@ -85,16 +100,16 @@
+             val answer = engine?.acceptOffer(incoming.body, link.peer.address.hostAddress, link.ownAddress.hostAddress)
+                 ?: error("RTC answer unavailable")
+             val signal = mediaSignal(CallSignal.Type.ACCEPT, CallSignal.Role.CALLEE, incoming.callId,
+-                incoming.nonce, answer, peer.deviceId)
++                incoming.nonce, answer)
+             if (!machine.accept(signal, now())) return false
+             session.sendFrame(MeshFrame(MeshFrame.Type.CALL_SIGNAL, signal.encode()))
+             setState(State.CONNECTING)
+             true
+-        }.getOrElse { cleanup(); false }
+-    }
+-
+-    @Synchronized
+-    fun refuse() {
++        }.getOrElse { machine.end(); cleanup(); setState(State.ENDED); false }
++    }
++
++    @Synchronized
++    override fun refuse() {
+         val incoming = offer ?: return
+         val signal = controlSignal(CallSignal.Type.REFUSE, incoming.callId, incoming.nonce)
+         runCatching { session.sendFrame(MeshFrame(MeshFrame.Type.CALL_SIGNAL, signal.encode())) }
+@@ -103,7 +118,7 @@
+     }
+ 
+     @Synchronized
+-    fun hangup() {
++    override fun hangup() {
+         val id = currentCallId()
+         if (id != null) {
+             val signal = controlSignal(CallSignal.Type.HANGUP, id, currentNonce())
+@@ -114,17 +129,38 @@
+     }
+ 
+     @Synchronized
+-    fun setMuted(value: Boolean) {
++    override fun setMuted(value: Boolean) {
+         muted = value
+         engine?.setMuted(value)
+     }
+ 
+-    private fun newEngine() = WebRtcLocalCall(context, link.network, onConnected = {
+-        if (it) setState(State.ACTIVE)
+-    }, onEnded = {
++    private fun newEngine(): WebRtcLocalCall {
++        val generation = ++engineGeneration
++        return WebRtcLocalCall(context, link.network, onConnected = {
++            if (it) callbacks.post { engineConnected(generation) }
++        }, onEnded = { callbacks.post { engineEnded(generation) } })
++    }
++
++    @Synchronized
++    private fun engineConnected(generation: Long) {
++        if (generation != engineGeneration) return
++        val id = currentCallId() ?: return
++        if (machine.connected(id)) setState(State.ACTIVE)
++    }
++
++    @Synchronized
++    private fun engineEnded(generation: Long) {
++        if (generation != engineGeneration) return
+         machine.end()
++        cleanup()
+         setState(State.ENDED)
+-    })
++    }
++
++    private fun resetEndedCall() {
++        if (state != State.ENDED) return
++        machine.resetForNewCall()
++        if (machine.state == LocalCallStateMachine.State.IDLE) setState(State.IDLE)
++    }
+ 
+     private fun validMedia(signal: CallSignal): Boolean = runCatching {
+         if (signal.body.isEmpty() || !MessageDigest.isEqual(LocalCallPolicy.sha256(signal.body), signal.sdpHash)) return false
+@@ -135,14 +171,14 @@
+     }.getOrDefault(false)
+ 
+     private fun mediaSignal(type: CallSignal.Type, role: CallSignal.Role, callId: ByteArray, nonce: ByteArray,
+-        sdp: String, device: ByteArray): CallSignal {
++        sdp: String): CallSignal {
+         val candidates = LocalCallPolicy.candidates(sdp, link.ownAddress.hostAddress)
+-        return CallSignal(type, callId, nonce, now() + 60, role, device, LocalCallPolicy.sha256(sdp),
++        return CallSignal(type, callId, nonce, now() + 60, role, own.deviceId, LocalCallPolicy.sha256(sdp),
+             LocalCallPolicy.fingerprint(sdp), LocalCallPolicy.digestCandidates(candidates), sdp)
+     }
+ 
+     private fun controlSignal(type: CallSignal.Type, id: ByteArray, nonce: ByteArray) =
+-        CallSignal(type, id, nonce, now() + 60, role, peer.deviceId,
++        CallSignal(type, id, nonce, now() + 60, role, own.deviceId,
+             ByteArray(32), ByteArray(32), ByteArray(32))
+ 
+     private fun sameNonce(signal: CallSignal): Boolean =
+@@ -154,7 +190,9 @@
+     private fun setState(value: State) { state = value; onState(value) }
+ 
+     private fun cleanup() {
++        engineGeneration++
+         offer = null
++        muted = false
+         val old = engine
+         engine = null
+         old?.close()
+diff --git a/ghost/android/local-calls/src/main/kotlin/org/ghost/calls/local/LocalCallPolicy.kt b/ghost/android/local-calls/src/main/kotlin/org/ghost/calls/local/LocalCallPolicy.kt
+--- a/ghost/android/local-calls/src/main/kotlin/org/ghost/calls/local/LocalCallPolicy.kt
++++ b/ghost/android/local-calls/src/main/kotlin/org/ghost/calls/local/LocalCallPolicy.kt
+@@ -12,12 +12,15 @@
+         val value = line.removePrefix("a=")
+         val parts = value.trim().split(Regex("\\s+"))
+         require(parts.size >= 8 && parts[0].startsWith("candidate:"))
+-        require(parts[2] == "UDP") { "only DTLS-SRTP over UDP is accepted" }
++        require(parts[2].equals("UDP", ignoreCase = true)) { "only DTLS-SRTP over UDP is accepted" }
+         require(parts[6] == "typ" && parts[7] == "host") { "only host candidates are accepted" }
+-        val address = parts[4]
+-        require(address == allowedAddress) { "candidate is not the verified peer" }
+-        val endpoint = LocalEndpoint.parse(address, parts[5].toIntOrNull() ?: -1)
+-        require(endpoint.address.hostAddress == allowedAddress)
++        val port = parts[5].toIntOrNull() ?: -1
++        // The authorized Android address can carry a local interface zone. Standard ICE SDP
++        // uses an unscoped numeric address and may compress the same IPv6 bytes differently.
++        require('%' !in parts[4]) { "ICE candidates must not select an interface zone" }
++        val endpoint = LocalEndpoint.parse(parts[4], port)
++        val allowed = LocalEndpoint.parse(allowedAddress.substringBefore('%'), port)
++        require(endpoint.address.address.contentEquals(allowed.address.address)) { "candidate is not the verified peer" }
+         return Candidate("0", 0, value)
+     }
+ 
+diff --git a/ghost/android/local-calls/src/main/kotlin/org/ghost/calls/local/WebRtcLocalCall.kt b/ghost/android/local-calls/src/main/kotlin/org/ghost/calls/local/WebRtcLocalCall.kt
+--- a/ghost/android/local-calls/src/main/kotlin/org/ghost/calls/local/WebRtcLocalCall.kt
++++ b/ghost/android/local-calls/src/main/kotlin/org/ghost/calls/local/WebRtcLocalCall.kt
+@@ -8,12 +8,15 @@
+ import android.net.Network
+ import android.net.NetworkCapabilities
+ import android.net.NetworkRequest
++import android.os.Handler
++import android.os.Looper
+ import org.webrtc.AudioSource
+ import org.webrtc.AudioTrack
+ import org.webrtc.DataChannel
+ import org.webrtc.IceCandidate
+ import org.webrtc.MediaConstraints
+ import org.webrtc.MediaStream
++import org.webrtc.MediaStreamTrack
+ import org.webrtc.PeerConnection
+ import org.webrtc.PeerConnectionFactory
+ import org.webrtc.RtpReceiver
+@@ -37,11 +40,14 @@
+     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
+         ?: throw IllegalStateException("connectivity unavailable")
+     private val audioManager = context.getSystemService(AudioManager::class.java)
++    private val callbacks = Handler(Looper.getMainLooper())
++    private val linkLost = Runnable { close() }
+     private val closed = AtomicBoolean(false)
+     private var factory: PeerConnectionFactory? = null
+     private var peer: PeerConnection? = null
+     private var source: AudioSource? = null
+     private var track: AudioTrack? = null
++    private var audioTransceiver: RtpTransceiver? = null
+     private var gathering = CompletableFuture<Boolean>()
+     private var previousAudioMode = AudioManager.MODE_NORMAL
+     private var previousSpeaker = false
+@@ -102,6 +108,8 @@
+             return
+         }
+         if (!audioStarted) {
++            val sender = checkNotNull(audioTransceiver).sender
++            check(sender.setTrack(checkNotNull(track), false)) { "RTC audio track refused" }
+             audioStarted = true
+             audioManager?.let {
+                 previousAudioMode = it.mode
+@@ -166,9 +174,17 @@
+         val newPeer = factory?.createPeerConnection(config, observer()) ?: error("RTC factory unavailable")
+         peer = newPeer
+         source = factory?.createAudioSource(MediaConstraints())
+-        track = factory?.createAudioTrack("audio-${System.identityHashCode(this)}", source)
+-        newPeer.addTrack(track, listOf("local-audio"))
++        val localTrack = checkNotNull(factory?.createAudioTrack("audio-${System.identityHashCode(this)}", source))
++        track = localTrack
+         newPeer.setAudioRecording(false)
++        val transceiver = checkNotNull(newPeer.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO, RtpTransceiver.RtpTransceiverInit(
++            RtpTransceiver.RtpTransceiverDirection.SEND_RECV, listOf("local-audio"),
++        )))
++        audioTransceiver = transceiver
++        val opus = checkNotNull(factory?.getRtpSenderCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO))
++            .codecs.filter { it.name.equals("opus", ignoreCase = true) }
++        check(opus.size == 1) { "exactly one Opus capability is required" }
++        transceiver.setCodecPreferences(opus).throwError()
+     }
+ 
+     private fun constraints() = MediaConstraints().apply {
+@@ -209,8 +225,15 @@
+         override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {}
+         override fun onConnectionChange(state: PeerConnection.PeerConnectionState?) {
+             when (state) {
+-                PeerConnection.PeerConnectionState.CONNECTED -> onConnected(true)
+-                PeerConnection.PeerConnectionState.FAILED, PeerConnection.PeerConnectionState.CLOSED -> close()
++                PeerConnection.PeerConnectionState.CONNECTED -> {
++                    callbacks.removeCallbacks(linkLost)
++                    onConnected(true)
++                }
++                PeerConnection.PeerConnectionState.DISCONNECTED -> {
++                    callbacks.removeCallbacks(linkLost)
++                    callbacks.postDelayed(linkLost, 4_000L)
++                }
++                PeerConnection.PeerConnectionState.FAILED, PeerConnection.PeerConnectionState.CLOSED -> callbacks.post(linkLost)
+                 else -> Unit
+             }
+         }
+@@ -234,11 +257,12 @@
+         }
+         this.callback = callback
+         connectivity.registerNetworkCallback(NetworkRequest.Builder()
+-            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(), callback)
++            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI_AWARE).build(), callback)
+     }
+ 
+     override fun close() {
+         if (!closed.compareAndSet(false, true)) return
++        callbacks.removeCallbacks(linkLost)
+         audioAccepted = false
+         muted = false
+         runCatching { peer?.setAudioRecording(false) }
+@@ -246,7 +270,7 @@
+         runCatching { source?.dispose() }
+         runCatching { peer?.close(); peer?.dispose() }
+         runCatching { factory?.dispose() }
+-        peer = null; source = null; track = null; factory = null
++        peer = null; source = null; track = null; audioTransceiver = null; factory = null
+         callback?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }
+         callback = null
+         connectivity.bindProcessToNetwork(null)
+diff --git a/ghost/android/local-calls/src/main/kotlin/org/ghost/calls/local/LabNoiseCallCoordinator.kt b/ghost/android/local-calls/src/main/kotlin/org/ghost/calls/local/LabNoiseCallCoordinator.kt
+new file mode 100644
+--- /dev/null
++++ b/ghost/android/local-calls/src/main/kotlin/org/ghost/calls/local/LabNoiseCallCoordinator.kt
+@@ -0,0 +1,296 @@
++package org.ghost.calls.local
++
++import android.Manifest
++import android.content.Context
++import android.content.pm.PackageManager
++import android.os.SystemClock
++import org.ghost.calls.local.LocalCallCoordinator.State
++import org.ghost.transport.local.MeshDevice
++import org.ghost.transport.local.MeshFrame
++import org.ghost.transport.local.MeshLinkSession
++import java.nio.ByteBuffer
++import java.security.MessageDigest
++import java.security.SecureRandom
++import java.util.concurrent.Executors
++import java.util.concurrent.TimeUnit
++
++/**
++ * Explicit lab alternative to the WebRTC gate. Media uses only the live direct Noise link and
++ * never enters the messaging, storage, forwarding or gateway paths.
++ */
++class LabNoiseCallCoordinator(
++    private val context: Context,
++    private val session: MeshLinkSession,
++    private val own: MeshDevice,
++    private val peer: MeshDevice,
++    private val now: () -> Long,
++    private val authorized: () -> Boolean,
++    private val onState: (State) -> Unit,
++    private val evidence: (String) -> Unit = {},
++) : MeshCallController {
++    private val machine = LocalCallStateMachine()
++    private val random = SecureRandom()
++    private val watchdog = Executors.newSingleThreadScheduledExecutor { task ->
++        Thread(task, "ghost-lab-call-watch").apply { isDaemon = true }
++    }
++    private var state = State.IDLE
++    private var offer: CallSignal? = null
++    private var role = CallSignal.Role.CALLER
++    private var audio: LabPcmAudio? = null
++    private var linkClosed = false
++    private var lastInbound = 0L
++    private var nextIncoming = 0L
++    private var nextOutgoing = 0L
++    private var framesIn = 0L
++    private var framesOut = 0L
++    private var sendTimeMs = 0L
++    private var rateWindow = 0L
++    private var rateCount = 0
++
++    init {
++        watchdog.scheduleWithFixedDelay(::checkLive, 150L, 150L, TimeUnit.MILLISECONDS)
++    }
++
++    @Synchronized
++    override fun start(): Boolean {
++        if (!canUseLink() || !hasMicrophone()) return false
++        prepareNextCall()
++        if (state != State.IDLE) return false
++        role = CallSignal.Role.CALLER
++        val call = signal(CallSignal.Type.OFFER, randomBytes(), randomBytes())
++        if (!machine.offer(call, now())) return false
++        offer = call
++        return runCatching {
++            sendControl(call)
++            publish(State.OUTGOING)
++            true
++        }.getOrElse { finish("offer-failed"); false }
++    }
++
++    @Synchronized
++    override fun accept(): Boolean {
++        val proposal = offer ?: return false
++        if (state != State.INCOMING || !canUseLink() || !hasMicrophone()) return false
++        val acceptance = signal(CallSignal.Type.ACCEPT, proposal.callId, proposal.nonce)
++        if (!machine.accept(acceptance, now())) return false
++        return runCatching {
++            sendControl(acceptance)
++            startAudio(proposal)
++            true
++        }.getOrElse { finish("accept-failed"); false }
++    }
++
++    @Synchronized
++    override fun onFrame(frame: MeshFrame) {
++        when (frame.type) {
++            MeshFrame.Type.LAB_CALL_CONTROL -> receiveControl(frame.payload)
++            MeshFrame.Type.LAB_CALL_AUDIO -> receiveAudio(frame.payload)
++            else -> Unit
++        }
++    }
++
++    private fun receiveControl(payload: ByteArray) {
++        val incoming = runCatching { CallSignal.parse(payload) }.getOrNull() ?: return
++        if (linkClosed || incoming.expiry <= now() || !incoming.device.contentEquals(peer.deviceId)) return
++        when (incoming.type) {
++            CallSignal.Type.OFFER -> {
++                if (!validFormat(incoming) || !canUseLink()) return
++                prepareNextCall()
++                if (state != State.IDLE || !machine.offer(incoming, now())) return
++                offer = incoming
++                role = CallSignal.Role.CALLEE
++                publish(State.INCOMING)
++            }
++            CallSignal.Type.ACCEPT -> {
++                if (state != State.OUTGOING || !matches(incoming) || !validFormat(incoming) ||
++                    !canUseLink() || !hasMicrophone() || !machine.accept(incoming, now())
++                ) return
++                runCatching { startAudio(checkNotNull(offer)) }.onFailure { finish("audio-start-failed") }
++            }
++            CallSignal.Type.REFUSE -> {
++                if (state == State.OUTGOING && matches(incoming) && machine.refuse(incoming, now())) finish("peer-refused")
++            }
++            CallSignal.Type.HANGUP -> {
++                if (matches(incoming) && incoming.role != role && machine.hangup(incoming, now())) finish("peer-hangup")
++            }
++        }
++    }
++
++    private fun startAudio(proposal: CallSignal) {
++        check(machine.connected(proposal.callId))
++        lastInbound = SystemClock.elapsedRealtime()
++        rateWindow = lastInbound
++        rateCount = 0
++        nextIncoming = 0
++        nextOutgoing = 0
++        framesIn = 0
++        framesOut = 0
++        sendTimeMs = 0
++        val stream = LabPcmAudio(context, { pcm -> sendAudio(proposal, pcm) }, {
++            if (!watchdog.isShutdown) runCatching { watchdog.execute { onEngineFailure(proposal) } }
++        }, evidence)
++        audio = stream
++        publish(State.ACTIVE)
++        stream.start()
++        evidence("audio-active")
++    }
++
++    @Synchronized
++    private fun onEngineFailure(proposal: CallSignal) {
++        if (offer === proposal) finish("engine-failed")
++    }
++
++    private fun sendAudio(proposal: CallSignal, pcm: ByteArray?) {
++        val frame = synchronized(this) {
++            if (state != State.ACTIVE || linkClosed || offer !== proposal) return
++            require(pcm == null || isPcmSize(pcm.size))
++            val payload = ByteBuffer.allocate(AUDIO_HEADER + (pcm?.size ?: 0) / LabCallMuLaw.PCM_BYTES_PER_SAMPLE)
++            payload.put(WIRE_VERSION).put(proposal.callId).put(proposal.nonce)
++                .put(role.wire.toByte()).putLong(nextOutgoing++)
++            if (pcm != null) LabCallMuLaw.encode(pcm, payload)
++            MeshFrame(MeshFrame.Type.LAB_CALL_AUDIO, payload.array())
++        }
++        try {
++            val began = SystemClock.elapsedRealtime()
++            session.sendFrame(frame)
++            val duration = SystemClock.elapsedRealtime() - began
++            if (pcm != null) synchronized(this) {
++                if (offer === proposal) {
++                    val previous = framesOut
++                    framesOut += pcm.size / PCM_BYTES
++                    sendTimeMs += duration
++                    if (framesOut / 50 != previous / 50) evidence("audio-sent count=$framesOut write_ms=$sendTimeMs")
++                }
++            }
++        } finally { frame.payload.fill(0) }
++    }
++
++    private fun receiveAudio(payload: ByteArray) {
++        val proposal = offer ?: return
++        val mediaBytes = payload.size - AUDIO_HEADER
++        if (state != State.ACTIVE || mediaBytes != 0 && !isPcmSize(mediaBytes * LabCallMuLaw.PCM_BYTES_PER_SAMPLE)) return
++        val bytes = ByteBuffer.wrap(payload)
++        if (bytes.get() != WIRE_VERSION) return
++        val callId = ByteArray(16).also { bytes.get(it) }
++        val nonce = ByteArray(16).also { bytes.get(it) }
++        val expectedRole = if (role == CallSignal.Role.CALLER) CallSignal.Role.CALLEE else CallSignal.Role.CALLER
++        if (!callId.contentEquals(proposal.callId) || !nonce.contentEquals(proposal.nonce) ||
++            bytes.get().toInt() != expectedRole.wire || bytes.long != nextIncoming
++        ) return
++        val at = SystemClock.elapsedRealtime()
++        if (at - rateWindow >= 1_000L) {
++            rateWindow = at
++            rateCount = 0
++        }
++        rateCount += maxOf(1, mediaBytes / ENCODED_BYTES)
++        if (rateCount > 75) {
++            finish("audio-rate-limit")
++            return
++        }
++        nextIncoming++
++        lastInbound = at
++        val stream = audio ?: return
++        val previous = framesIn
++        while (bytes.hasRemaining()) {
++            val pcm = LabCallMuLaw.decodeFrame(bytes, ENCODED_BYTES)
++            stream.offer(pcm)
++            framesIn++
++        }
++        if (framesIn / 50 != previous / 50) evidence("audio-received count=$framesIn")
++    }
++
++    private fun checkLive() {
++        val current = synchronized(this) { offer } ?: return
++        // The authorization recheck reads the database. It cannot hold the same monitor
++        // used by the capture and playback paths while storage I/O is in flight.
++        val permitted = runCatching(authorized).getOrDefault(false)
++        synchronized(this) {
++            if (offer !== current || linkClosed) return
++            val active = state == State.ACTIVE
++            when {
++                !permitted -> finish("authorization-ended")
++                active && !hasMicrophone() -> finish("microphone-permission-ended")
++                active && SystemClock.elapsedRealtime() - lastInbound >= 1_600L -> finish("audio-timeout")
++                !active && current.expiry <= now() -> finish("offer-expired")
++            }
++        }
++    }
++
++    override fun refuse() = stopFromUi(CallSignal.Type.REFUSE)
++    override fun hangup() = stopFromUi(CallSignal.Type.HANGUP)
++
++    private fun stopFromUi(type: CallSignal.Type) {
++        val response = synchronized(this) {
++            val proposal = offer ?: return
++            if (type == CallSignal.Type.REFUSE && state != State.INCOMING) return
++            val result = signal(type, proposal.callId, proposal.nonce)
++            finish("local-stop")
++            result
++        }
++        runCatching { sendControl(response) }
++    }
++
++    @Synchronized
++    override fun setMuted(value: Boolean) { audio?.setMuted(value) }
++
++    @Synchronized
++    override fun close() {
++        linkClosed = true
++        watchdog.shutdownNow()
++        if (offer != null) finish("link-ended")
++    }
++
++    private fun finish(reason: String) {
++        val stream = audio
++        audio = null
++        offer = null
++        machine.end()
++        runCatching { stream?.close() }
++        publish(State.ENDED)
++        evidence("audio-ended reason=$reason received=$framesIn sent=$framesOut")
++    }
++
++    private fun prepareNextCall() {
++        if (state == State.ENDED) {
++            machine.resetForNewCall()
++            publish(State.IDLE)
++        }
++    }
++
++    private fun matches(signal: CallSignal): Boolean = offer?.let {
++        signal.callId.contentEquals(it.callId) && signal.nonce.contentEquals(it.nonce)
++    } == true
++
++    private fun sendControl(control: CallSignal) =
++        session.sendFrame(MeshFrame(MeshFrame.Type.LAB_CALL_CONTROL, control.encode()))
++
++    private fun signal(type: CallSignal.Type, id: ByteArray, nonce: ByteArray): CallSignal {
++        val body = if (type == CallSignal.Type.OFFER || type == CallSignal.Type.ACCEPT) FORMAT else ""
++        return CallSignal(type, id, nonce, now() + 45L, role, own.deviceId, LocalCallPolicy.sha256(body),
++            ByteArray(32), ByteArray(32), body)
++    }
++
++    private fun validFormat(signal: CallSignal) = signal.body == FORMAT &&
++        MessageDigest.isEqual(signal.sdpHash, LocalCallPolicy.sha256(FORMAT)) &&
++        signal.fingerprint.all { it == 0.toByte() } && signal.candidateDigest.all { it == 0.toByte() }
++
++    private fun randomBytes() = ByteArray(16).also(random::nextBytes)
++    private fun isPcmSize(size: Int) = size in PCM_BYTES..(PCM_BYTES * LabPcmAudio.FRAMES_PER_PACKET) && size % PCM_BYTES == 0
++    private fun canUseLink() = !linkClosed && authorized()
++    private fun hasMicrophone() = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
++
++    private fun publish(next: State) {
++        state = next
++        onState(next)
++        evidence("call-state=$next")
++    }
++
++    companion object {
++        private const val FORMAT = "ghost-lab-noise-g711u-8k-mono-4x20ms-v3"
++        private const val WIRE_VERSION: Byte = 3
++        private const val PCM_BYTES = 640
++        private const val ENCODED_BYTES = PCM_BYTES / LabCallMuLaw.PCM_BYTES_PER_SAMPLE
++        private const val AUDIO_HEADER = 1 + 16 + 16 + 1 + 8
++    }
++}
++
+diff --git a/ghost/android/local-calls/src/main/kotlin/org/ghost/calls/local/LabPcmAudio.kt b/ghost/android/local-calls/src/main/kotlin/org/ghost/calls/local/LabPcmAudio.kt
+new file mode 100644
+--- /dev/null
++++ b/ghost/android/local-calls/src/main/kotlin/org/ghost/calls/local/LabPcmAudio.kt
+@@ -0,0 +1,369 @@
++package org.ghost.calls.local
++
++import android.media.AudioAttributes
++import android.media.AudioFormat
++import android.media.AudioRecord
++import android.media.AudioTrack
++import android.media.MediaRecorder
++import android.os.Process
++import android.content.Context
++import java.util.ArrayDeque
++import java.util.concurrent.atomic.AtomicBoolean
++import kotlin.math.max
++
++/**
++ * Laboratory-only raw PCM audio for a call which already has an authenticated direct carrier.
++ *
++ * This class deliberately contains no transport, retry, identity or persistence logic. The
++ * caller supplies the Noise-session send function and must reject frames which do not belong to
++ * the current call before invoking [offer]. PCM16 little-endian, 16 kHz, mono is used so the
++ * first physical probe exercises the call lifecycle independently of codec negotiation.
++ */
++internal class LabPcmAudio(
++    context: Context,
++    private val send: (ByteArray?) -> Unit,
++    private val onFailure: () -> Unit,
++    private val onEvidence: (String) -> Unit = {},
++) : AutoCloseable {
++    private val appContext = context.applicationContext
++    private val closed = AtomicBoolean(false)
++    private val stateLock = Any()
++    private val playbackLock = Object()
++    private val playbackQueue = ArrayDeque<ByteArray>(MAX_QUEUE)
++    private val captureLock = Object()
++    private val captureQueue = ArrayDeque<ByteArray>(CAPTURE_QUEUE)
++    private val worker: Thread
++    private val sender: Thread
++    private val playback: Thread
++    private var recorder: AudioRecord? = null
++    @Volatile private var muted = false
++    private var captureActive = false
++    private var started = false
++    private var playbackEvidenceEmitted = false
++    private var captured = 0L
++    private var discarded = 0L
++    private var audioManager: android.media.AudioManager? = null
++    private var previousMode = android.media.AudioManager.MODE_NORMAL
++    private var previousSpeaker = false
++    private var audioManagerCaptured = false
++    private val failureReported = AtomicBoolean(false)
++
++    init {
++        audioManager = appContext.getSystemService(android.media.AudioManager::class.java)
++        worker = Thread(::captureLoop, "ghost-lab-pcm-capture").apply {
++            isDaemon = true
++        }
++        sender = Thread(::sendLoop, "ghost-lab-pcm-send").apply {
++            isDaemon = true
++        }
++        playback = Thread(::playbackLoop, "ghost-lab-pcm-playback").apply {
++            isDaemon = true
++        }
++    }
++
++    /** Starts capture and playback. The caller must invoke this only after explicit call accept. */
++    fun start() {
++        synchronized(stateLock) {
++            check(!closed.get()) { "audio is closed" }
++            if (!started) {
++                started = true
++                worker.start()
++                sender.start()
++                playback.start()
++            }
++        }
++    }
++
++    /**
++     * Takes ownership of [bytes]. The buffer must be exactly one PCM frame. It is zeroed after
++     * playback or when evicted from the bounded queue.
++     */
++    fun offer(bytes: ByteArray) {
++        if (bytes.size != FRAME_BYTES) {
++            bytes.fill(0)
++            return
++        }
++        synchronized(playbackLock) {
++            if (closed.get()) {
++                bytes.fill(0)
++                return
++            }
++            while (playbackQueue.size >= MAX_QUEUE) {
++                playbackQueue.removeFirst().fill(0)
++            }
++            playbackQueue.addLast(bytes)
++            playbackLock.notifyAll()
++        }
++    }
++
++    /** Mute stops AudioRecord. While muted the call remains alive using empty keepalives. */
++    fun setMuted(value: Boolean) {
++        synchronized(stateLock) {
++            if (closed.get() || muted == value) return
++            muted = value
++            if (value) {
++                stopRecorderLocked()
++                synchronized(captureLock) {
++                    while (captureQueue.isNotEmpty()) captureQueue.removeFirst().fill(0)
++                    captureLock.notifyAll()
++                }
++            }
++        }
++        if (!value) synchronized(stateLock) {
++            if (!closed.get() && started) runCatching { createRecorderLocked() }
++                .onFailure { signalFailure() }
++        }
++    }
++
++    override fun close() {
++        if (!closed.compareAndSet(false, true)) return
++        synchronized(stateLock) { stopRecorderLocked() }
++        synchronized(playbackLock) {
++            while (playbackQueue.isNotEmpty()) playbackQueue.removeFirst().fill(0)
++            playbackLock.notifyAll()
++        }
++        synchronized(captureLock) {
++            while (captureQueue.isNotEmpty()) captureQueue.removeFirst().fill(0)
++            captureLock.notifyAll()
++        }
++        // AudioRecord.stop/release has already run. Workers exit on closed; a writer may
++        // still be unwinding a session write and must not be joined from call teardown.
++        restoreAudioMode()
++    }
++
++    private fun captureLoop() {
++        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
++        while (!closed.get()) {
++            val current = try {
++                synchronized(stateLock) {
++                    if (!muted && recorder == null) createRecorderLocked()
++                    recorder
++                }
++            } catch (_: Throwable) {
++                signalFailure()
++                null
++            }
++            if (current == null) {
++                sleepQuietly(KEEPALIVE_MILLIS)
++                continue
++            }
++            val frame = ByteArray(FRAME_BYTES)
++            var offset = 0
++            while (offset < FRAME_BYTES && !closed.get()) {
++                val read = try {
++                    current.read(frame, offset, FRAME_BYTES - offset, AudioRecord.READ_BLOCKING)
++                } catch (_: Throwable) {
++                    -1
++                }
++                if (read > 0) {
++                    offset += read
++                } else {
++                    val currentlyMuted = synchronized(stateLock) { muted }
++                    if (!closed.get() && !currentlyMuted && read < 0) signalFailure()
++                    if (read == 0) sleepQuietly(2L)
++                    break
++                }
++            }
++            if (offset == FRAME_BYTES && !closed.get()) {
++                val allowed = synchronized(stateLock) { !muted && !closed.get() }
++                if (allowed) enqueueCaptured(frame) else frame.fill(0)
++            } else {
++                frame.fill(0)
++            }
++        }
++    }
++
++    private fun enqueueCaptured(frame: ByteArray) {
++        synchronized(captureLock) {
++            if (closed.get()) {
++                frame.fill(0)
++                return
++            }
++            while (captureQueue.size >= CAPTURE_QUEUE) {
++                captureQueue.removeFirst().fill(0)
++                discarded++
++            }
++            captureQueue.addLast(frame)
++            captureLock.notifyAll()
++            if (++captured % 50L == 0L) onEvidenceSafe("audio-captured count=$captured dropped=$discarded")
++        }
++    }
++
++    private fun sendLoop() {
++        var nextHeartbeat = System.nanoTime()
++        while (!closed.get()) {
++            val frame = nextPacket()
++            if (frame != null) {
++                try {
++                    // A transport write can block or enter the call coordinator. Never
++                    // hold the recorder lock across it, so timeout and mute can stop capture.
++                    if (!closed.get() && !muted) send(frame)
++                } catch (_: Throwable) {
++                    signalFailure()
++                } finally {
++                    frame.fill(0)
++                }
++                continue
++            }
++            if (closed.get()) break
++            if (muted) {
++                val now = System.nanoTime()
++                if (now >= nextHeartbeat) {
++                    try {
++                        if (!closed.get() && muted) send(null)
++                    } catch (_: Throwable) {
++                        signalFailure()
++                    }
++                    nextHeartbeat = now + KEEPALIVE_MILLIS * 1_000_000L
++                }
++                sleepQuietly(10L)
++            } else {
++                nextHeartbeat = System.nanoTime()
++            }
++        }
++    }
++
++    private fun nextPacket(): ByteArray? = synchronized(captureLock) {
++        if (captureQueue.isEmpty() && !closed.get()) captureLock.wait(KEEPALIVE_MILLIS)
++        if (captureQueue.isEmpty() || closed.get() || muted) return@synchronized null
++        val deadline = System.nanoTime() + BATCH_WAIT_MILLIS * 1_000_000L
++        while (captureQueue.size < FRAMES_PER_PACKET && !closed.get() && !muted) {
++            val remainingMillis = (deadline - System.nanoTime()) / 1_000_000L
++            if (remainingMillis <= 0L) break
++            captureLock.wait(remainingMillis)
++        }
++        if (captureQueue.isEmpty() || closed.get() || muted) return@synchronized null
++        val count = minOf(FRAMES_PER_PACKET, captureQueue.size)
++        ByteArray(count * FRAME_BYTES).also { packet ->
++            repeat(count) { index ->
++                val pcm = captureQueue.removeFirst()
++                try { pcm.copyInto(packet, index * FRAME_BYTES) } finally { pcm.fill(0) }
++            }
++        }
++    }
++
++    private fun playbackLoop() {
++        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
++        val track = try { createTrack() } catch (_: Throwable) {
++            signalFailure()
++            return
++        }
++        try {
++            track.play()
++            while (!closed.get()) {
++                val frame = synchronized(playbackLock) {
++                    while (playbackQueue.isEmpty() && !closed.get()) playbackLock.wait(JOIN_MILLIS)
++                    if (playbackQueue.isEmpty()) null else playbackQueue.removeFirst()
++                } ?: continue
++                try {
++                    val written = track.write(frame, 0, frame.size)
++                    if (written < 0) signalFailure()
++                    else if (written > 0 && !playbackEvidenceEmitted) {
++                        playbackEvidenceEmitted = true
++                        onEvidenceSafe("playback-audio")
++                    }
++                } finally {
++                    frame.fill(0)
++                }
++            }
++        } catch (_: InterruptedException) {
++            Thread.currentThread().interrupt()
++        } catch (_: Throwable) {
++            if (!closed.get()) signalFailure()
++        } finally {
++            runCatching { track.pause() }
++            runCatching { track.flush() }
++            runCatching { track.stop() }
++            track.release()
++        }
++    }
++
++    private fun createRecorderLocked() {
++        if (muted || recorder != null || closed.get()) return
++        val minimum = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL_IN, ENCODING)
++        require(minimum > 0) { "microphone unavailable" }
++        val record = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, SAMPLE_RATE,
++            CHANNEL_IN, ENCODING, max(minimum, FRAME_BYTES * 2))
++        try {
++            check(record.state == AudioRecord.STATE_INITIALIZED) { "microphone initialization failed" }
++            record.startRecording()
++        } catch (failure: Throwable) {
++            record.release()
++            throw failure
++        }
++        recorder = record
++        if (!captureActive) {
++            captureActive = true
++            onEvidenceSafe("capture-on")
++            audioManager?.let {
++                if (!audioManagerCaptured) {
++                    previousMode = it.mode
++                    previousSpeaker = it.isSpeakerphoneOn
++                    audioManagerCaptured = true
++                }
++                it.mode = android.media.AudioManager.MODE_IN_COMMUNICATION
++                it.isSpeakerphoneOn = true
++            }
++        }
++    }
++
++    private fun stopRecorderLocked() {
++        val record = recorder ?: return
++        recorder = null
++        runCatching { record.stop() }
++        record.release()
++        if (captureActive) {
++            captureActive = false
++            onEvidenceSafe("capture-off")
++        }
++    }
++
++    private fun createTrack(): AudioTrack {
++        val format = AudioFormat.Builder().setSampleRate(SAMPLE_RATE).setEncoding(ENCODING)
++            .setChannelMask(CHANNEL_OUT).build()
++        val minimum = AudioTrack.getMinBufferSize(SAMPLE_RATE, CHANNEL_OUT, ENCODING)
++        require(minimum > 0) { "speaker unavailable" }
++        return AudioTrack.Builder().setAudioAttributes(AudioAttributes.Builder()
++            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
++            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
++            .setAudioFormat(format).setBufferSizeInBytes(max(minimum, FRAME_BYTES * 4))
++            .setTransferMode(AudioTrack.MODE_STREAM).build().also {
++                check(it.state == AudioTrack.STATE_INITIALIZED) { "speaker initialization failed" }
++            }
++    }
++
++    private fun signalFailure() {
++        if (closed.get()) return
++        synchronized(stateLock) { stopRecorderLocked() }
++        if (failureReported.compareAndSet(false, true)) runCatching { onFailure() }
++    }
++
++    private fun restoreAudioMode() {
++        audioManager?.let {
++            if (audioManagerCaptured) {
++                runCatching { it.mode = previousMode }
++                runCatching { it.isSpeakerphoneOn = previousSpeaker }
++                audioManagerCaptured = false
++            }
++        }
++    }
++
++    private fun onEvidenceSafe(value: String) = runCatching { onEvidence(value) }
++    private fun sleepQuietly(millis: Long) = try { Thread.sleep(millis) } catch (_: InterruptedException) {
++        Thread.currentThread().interrupt()
++    }
++
++    companion object {
++        const val SAMPLE_RATE = 16_000
++        const val FRAME_BYTES = 640
++        const val FRAMES_PER_PACKET = 4
++        private const val CHANNEL_IN = AudioFormat.CHANNEL_IN_MONO
++        private const val CHANNEL_OUT = AudioFormat.CHANNEL_OUT_MONO
++        private const val ENCODING = AudioFormat.ENCODING_PCM_16BIT
++        private const val MAX_QUEUE = 8
++        private const val CAPTURE_QUEUE = 6
++        private const val BATCH_WAIT_MILLIS = 75L
++        private const val KEEPALIVE_MILLIS = 200L
++        private const val JOIN_MILLIS = 500L
++    }
++}
+diff --git a/ghost/android/local-calls/src/main/kotlin/org/ghost/calls/local/LabCallMuLaw.kt b/ghost/android/local-calls/src/main/kotlin/org/ghost/calls/local/LabCallMuLaw.kt
+new file mode 100644
+--- /dev/null
++++ b/ghost/android/local-calls/src/main/kotlin/org/ghost/calls/local/LabCallMuLaw.kt
+@@ -0,0 +1,37 @@
++package org.ghost.calls.local
++
++import java.nio.ByteBuffer
++import java.nio.ByteOrder
++import kotlin.math.abs
++
++/** G.711 μ-law for the lab call. Android I/O stays PCM16 at 16 kHz. */
++internal object LabCallMuLaw {
++    const val PCM_BYTES_PER_SAMPLE = 4
++    private const val BIAS = 132
++    private const val CLIP = 32_635
++
++    fun encode(pcm: ByteArray, network: ByteBuffer) {
++        val source = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN)
++        while (source.hasRemaining()) {
++            // Average each pair before reducing the sample rate from 16 to 8 kHz.
++            val sample = (source.short.toInt() + source.short.toInt()) / 2
++            val magnitude = abs(sample).coerceAtMost(CLIP) + BIAS
++            val exponent = 24 - Integer.numberOfLeadingZeros(magnitude)
++            val mantissa = (magnitude ushr (exponent + 3)) and 15
++            val sign = if (sample < 0) 128 else 0
++            network.put((sign or (exponent shl 4) or mantissa).inv().toByte())
++        }
++    }
++
++    fun decodeFrame(network: ByteBuffer, samples: Int): ByteArray {
++        val pcm = ByteBuffer.allocate(samples * PCM_BYTES_PER_SAMPLE).order(ByteOrder.LITTLE_ENDIAN)
++        repeat(samples) {
++            val code = network.get().toInt().inv() and 255
++            val exponent = (code ushr 4) and 7
++            val value = (((code and 15) shl 3) + BIAS shl exponent) - BIAS
++            val sample = (if (code and 128 != 0) -value else value).toShort()
++            pcm.putShort(sample).putShort(sample)
++        }
++        return pcm.array()
++    }
++}
+diff --git a/ghost/android/local-calls/src/test/kotlin/org/ghost/calls/local/LabCallMuLawTest.kt b/ghost/android/local-calls/src/test/kotlin/org/ghost/calls/local/LabCallMuLawTest.kt
+new file mode 100644
+--- /dev/null
++++ b/ghost/android/local-calls/src/test/kotlin/org/ghost/calls/local/LabCallMuLawTest.kt
+@@ -0,0 +1,22 @@
++package org.ghost.calls.local
++
++import java.nio.ByteBuffer
++import java.nio.ByteOrder
++import org.junit.Assert.assertArrayEquals
++import org.junit.Test
++
++class LabCallMuLawTest {
++    @Test
++    fun silenceAndSignedPeakVectorsMatchMuLaw() {
++        val pcm = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
++            .putShort(0).putShort(0)
++            .putShort(Short.MAX_VALUE).putShort(Short.MAX_VALUE)
++            .putShort(Short.MIN_VALUE).putShort(Short.MIN_VALUE)
++        val network = ByteBuffer.allocate(3)
++        LabCallMuLaw.encode(pcm.array(), network)
++        assertArrayEquals(byteArrayOf(0xff.toByte(), 0x80.toByte(), 0), network.array())
++        network.flip()
++        val decoded = ByteBuffer.wrap(LabCallMuLaw.decodeFrame(network, 3)).order(ByteOrder.LITTLE_ENDIAN)
++        assertArrayEquals(shortArrayOf(0, 0, 32124, 32124, -32124, -32124), ShortArray(6) { decoded.short })
++    }
++}
+diff --git a/ghost/android/local-calls/src/test/kotlin/org/ghost/calls/local/CallStateTest.kt b/ghost/android/local-calls/src/test/kotlin/org/ghost/calls/local/CallStateTest.kt
+--- a/ghost/android/local-calls/src/test/kotlin/org/ghost/calls/local/CallStateTest.kt
++++ b/ghost/android/local-calls/src/test/kotlin/org/ghost/calls/local/CallStateTest.kt
+@@ -14,11 +14,18 @@
+ 
+     @Test
+     fun signalRoundTripIsStrict() {
+-        val encoded = signal().encode()
+-        val decoded = CallSignal.parse(encoded)
+-        assertEquals(CallSignal.Type.OFFER, decoded.type)
+-        assertEquals("v=0", decoded.body)
+-        assertThrows { CallSignal.parse(encoded + 1) }
++        for (type in CallSignal.Type.entries) {
++            for (role in CallSignal.Role.entries) {
++                val original = signal(type, role)
++                val encoded = original.encode()
++                val decoded = CallSignal.parse(encoded)
++                assertEquals(type, decoded.type)
++                assertEquals(role, decoded.role)
++                assertEquals(original.body, decoded.body)
++                assertTrue(original.device.contentEquals(decoded.device))
++                assertThrows { CallSignal.parse(encoded + 1) }
++            }
++        }
+     }
+ 
+     @Test
+diff --git a/ghost/android/local-calls/src/test/kotlin/org/ghost/calls/local/LocalCallPolicyTest.kt b/ghost/android/local-calls/src/test/kotlin/org/ghost/calls/local/LocalCallPolicyTest.kt
+--- a/ghost/android/local-calls/src/test/kotlin/org/ghost/calls/local/LocalCallPolicyTest.kt
++++ b/ghost/android/local-calls/src/test/kotlin/org/ghost/calls/local/LocalCallPolicyTest.kt
+@@ -8,13 +8,23 @@
+     private val peer = "192.168.49.2"
+     private val fingerprint = "AA:BB:" + (0 until 30).joinToString(":") { "01" }
+     private fun sdp(candidate: String = "a=candidate:0 1 UDP 2130706431 $peer 5000 typ host") =
+-        "v=0\r\nm=audio 5000 UDP/TLS/RTP/SAVPF 111\r\na=fingerprint:sha-256 $fingerprint\r\n$candidate\r\n"
++        "v=0\r\nm=audio 5000 UDP/TLS/RTP/SAVPF 111\r\na=fingerprint:sha-256 $fingerprint\r\n" +
++            "a=rtpmap:111 opus/48000/2\r\n$candidate\r\n"
+ 
+     @Test
+     fun authorizedHostCandidateAndOpusAudioPass() {
+         val filtered = LocalCallPolicy.filterSdp(sdp(), peer)
+         assertEquals(1, LocalCallPolicy.candidates(filtered, peer).size)
+         assertEquals(32, LocalCallPolicy.fingerprint(filtered).size)
++    }
++
++    @Test
++    fun nativeIceRecognizesExactAwareAddressAcrossRepresentations() {
++        val sdp = sdp("a=candidate:0 1 udp 2130706431 fe80::a:b 5000 typ host")
++        val aware = "fe80:0:0:0:0:0:a:b%aware_data0"
++        assertEquals(1, LocalCallPolicy.candidates(LocalCallPolicy.filterSdp(sdp, aware), aware).size)
++        assertThrows { LocalCallPolicy.filterSdp(sdp, "fe80::a:c%aware_data0") }
++        assertThrows { LocalCallPolicy.filterSdp(sdp.replace("fe80::a:b", "fe80::a:b%wlan0"), aware) }
+     }
+ 
+     @Test
+diff --git a/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/LocalLink.kt b/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/LocalLink.kt
+--- a/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/LocalLink.kt
++++ b/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/LocalLink.kt
+@@ -14,6 +14,7 @@
+ import java.net.ConnectException
+ import java.net.InetSocketAddress
+ import java.net.Socket
++import java.nio.ByteBuffer
+ 
+ /** Authorizes the exact descriptor endpoint on the exact local network before any socket is opened. */
+ fun interface EndpointAuthorizer {
+@@ -49,8 +50,14 @@
+     private constructor(fd: FileDescriptor) : this(null, fd, FileInputStream(fd), FileOutputStream(fd))
+ 
+     internal fun writePacket(packet: ByteArray) = synchronized(writeLock) {
+-        output.writeInt(packet.size)
+-        output.write(packet)
++        // Write the length and ciphertext together for time-sensitive small packets. Sending
++        // them separately can leave the payload waiting on a delayed ACK for the prefix.
++        if (packet.size <= 4_096) {
++            output.write(ByteBuffer.allocate(Int.SIZE_BYTES + packet.size).putInt(packet.size).put(packet).array())
++        } else {
++            output.writeInt(packet.size)
++            output.write(packet)
++        }
+         output.flush()
+     }
+ 
+@@ -107,6 +114,7 @@
+         internal fun accepted(fd: FileDescriptor): LocalLink {
+             Os.setsockoptTimeval(fd, OsConstants.SOL_SOCKET, OsConstants.SO_RCVTIMEO,
+                 StructTimeval.fromMillis(CONNECT_TIMEOUT_MS.toLong()))
++            Os.setsockoptInt(fd, OsConstants.IPPROTO_TCP, OsConstants.TCP_NODELAY, 1)
+             return LocalLink(fd)
+         }
+     }
+diff --git a/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/MeshFrame.kt b/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/MeshFrame.kt
+--- a/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/MeshFrame.kt
++++ b/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/MeshFrame.kt
+@@ -10,7 +10,8 @@
+     enum class Type(val code: Int, val control: Boolean) {
+         HELLO(1, true), HANDSHAKE(2, true), GRANT(3, true), GRANT_REVOKE(4, true),
+         INVENTORY(5, true), OBJECT(6, false), CUSTODY_ACK(7, true), DELIVERY_ACK(8, true),
+-        PING(9, true), GOODBYE(10, true), FRAGMENT(11, false), CALL_SIGNAL(12, false);
++        PING(9, true), GOODBYE(10, true), FRAGMENT(11, false), CALL_SIGNAL(12, false),
++        LAB_CALL_CONTROL(13, true), LAB_CALL_AUDIO(14, true);
+ 
+         companion object {
+             fun fromCode(code: Int): Type? = entries.firstOrNull { it.code == code }
+diff --git a/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/MeshLinkSession.kt b/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/MeshLinkSession.kt
+--- a/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/MeshLinkSession.kt
++++ b/ghost/android/transport-local/src/main/kotlin/org/ghost/transport/local/MeshLinkSession.kt
+@@ -78,8 +78,13 @@
+         try {
+             resourceGate.readLock().withLock {
+                 check(!terminated.get()) { "mesh session is closed" }
+-                val id = ByteArray(16).also(random::nextBytes)
+-                MeshFragmentation.split(frame, id).forEach { sendEncrypted(it.encode()) }
++                if (frame.type == MeshFrame.Type.LAB_CALL_AUDIO) {
++                    val plain = frame.encode()
++                    try { sendEncrypted(plain) } finally { plain.fill(0) }
++                } else {
++                    val id = ByteArray(16).also(random::nextBytes)
++                    MeshFragmentation.split(frame, id).forEach { sendEncrypted(it.encode()) }
++                }
+             }
+         } catch (t: Throwable) {
+             // Any output may be partial: terminate and close the link, never attempt a GOODBYE next.
+@@ -96,7 +101,8 @@
+             while (true) {
+                 val encrypted = LocalPackets.read(link)
+                 val plain = crypto.receive(encrypted) ?: throw SecurityException("invalid Noise transport packet")
+-                assembler.accept(MeshFrame.decode(plain))?.let { return it }
++                val frame = try { MeshFrame.decode(plain) } finally { plain.fill(0) }
++                assembler.accept(frame)?.let { return it }
+             }
+             throw IllegalStateException("unreachable")
+         }

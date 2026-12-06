@@ -1,0 +1,14 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 46815f4..34f77eb 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -5,4 +5,9 @@ add_library(sealpir pir.hpp pir.cpp pir_client.hpp pir_client.cpp pir_server.hpp
+ target_link_libraries(sealpir SEAL::seal)
+ 
+ add_executable(main main.cpp)
++add_executable(pung_benchmark benchmark.cpp)
++find_package(OpenSSL REQUIRED)
++add_executable(fixed_round_prototype fixed_round_prototype.cpp)
++target_link_libraries(fixed_round_prototype sealpir OpenSSL::Crypto)
++target_link_libraries(pung_benchmark sealpir)
+ target_link_libraries(main sealpir)

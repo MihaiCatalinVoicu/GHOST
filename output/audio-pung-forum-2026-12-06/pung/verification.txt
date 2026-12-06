@@ -1,0 +1,3 @@
+scenario=pair-permutation all_expected=true opened=4 idle=20 tamper_rejected=true queries=24 query_bytes=3155040 reply_bytes=6302304 setup_us=665 query_us=22447 deserialize_us=7241 server_us=73608 decode_us=13419 total_us=117380
+scenario=one-idle all_expected=true opened=1 idle=23 tamper_rejected=true queries=24 query_bytes=3155040 reply_bytes=6302304 setup_us=680 query_us=22613 deserialize_us=8172 server_us=76287 decode_us=16660 total_us=124412
+scenario=pair-permutation-ac all_expected=true opened=4 idle=20 tamper_rejected=true queries=24 query_bytes=3155040 reply_bytes=6302304 setup_us=771 query_us=22724 deserialize_us=7420 server_us=72319 decode_us=13127 total_us=116361
