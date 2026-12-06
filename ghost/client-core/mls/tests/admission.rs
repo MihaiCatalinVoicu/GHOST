@@ -58,6 +58,30 @@ fn join_from(
     j.generation = Some(joined.generation);
 }
 
+#[test]
+fn a_join_invite_expires_after_its_signed_day() {
+    let mut w = World::create(91, 0);
+    let day = w.day;
+    let (_, kp, evidence, _, _) = w.invite_and_key_package_expiring(0, day);
+    let (_, next_kp, next_evidence, _, _) = w.invite_and_key_package_expiring(0, day + 1);
+    let mut request = w.request(0);
+    request.adds.push((kp, evidence));
+    let owner = w.owner();
+    let rows = owner.wrapped();
+    assert!(owner.ctx.commit(&owner.ch, &WrappedRows(&rows), &request, day).is_ok());
+
+    request.commit_minute = minute(day + 1);
+    assert_eq!(
+        owner.ctx.commit(&owner.ch, &WrappedRows(&rows), &request, day + 1).err(),
+        Some(MlsError::at(Code::InvalidEvidence, 0)),
+    );
+
+    // Both KeyPackages were issued on `day`. The next day's admission succeeds when only
+    // the invitation was issued with a later expiry.
+    request.adds = vec![(next_kp, next_evidence)];
+    assert!(owner.ctx.commit(&owner.ch, &WrappedRows(&rows), &request, day + 1).is_ok());
+}
+
 /// §5.7 (S0-16): a pass with more Adds than fit the small floor keeps the first ones and defers
 /// the rest from the end; the commit fits `C(4096)`.
 #[test]
@@ -318,7 +342,7 @@ fn a_restore_swap_rotates_and_the_restored_device_joins() {
             &WrappedRows(&rows),
             &g.g_env,
             g.generation,
-            w.day + 7,
+            w.day,
             0,
             None,
             false,
@@ -360,6 +384,12 @@ fn a_restore_swap_rotates_and_the_restored_device_joins() {
     let mut req = w.request(0);
     req.swaps
         .push((p, kp.key_package.clone(), SwapEvidence::Restore(ev)));
+    let mut expired = req.clone();
+    expired.commit_minute = minute(w.day + 1);
+    assert_eq!(
+        owner.ctx.commit(&owner.ch, &WrappedRows(&rows), &expired, w.day + 1).err(),
+        Some(MlsError::at(Code::InvalidEvidence, 0)),
+    );
     let out = w.commit_and_settle(0, &req);
     assert!(out.rotates, "a restore swap rotates the generation");
     assert_eq!(out.summary.swaps.len(), 1);

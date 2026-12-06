@@ -1369,7 +1369,7 @@ impl MlsContext {
             {
                 return Err(MlsError::at(Code::InvalidKeyPackage, i as u16));
             }
-            check::verify_admit(&channel_id, &pre, &removed_keys, ev, &kp)
+            check::verify_admit(&channel_id, &pre, &removed_keys, ev, &kp, commit_day)
                 .map_err(|_| MlsError::at(Code::InvalidEvidence, i as u16))?;
             adds.push((kp, ev.clone()));
         }
@@ -1382,7 +1382,7 @@ impl MlsContext {
                 return Err(MlsError::at(Code::InvalidKeyPackage, at));
             }
             let leaf = pre.leaf_of(key).ok_or(MlsError::new(Code::InvalidPolicy))?;
-            check::verify_swap(&channel_id, &pre, key, &removed_keys, ev, &kp)
+            check::verify_swap(&channel_id, &pre, key, &removed_keys, ev, &kp, commit_day)
                 .map_err(|_| MlsError::at(Code::InvalidEvidence, at))?;
             swaps.push((leaf, kp, ev.clone()));
         }

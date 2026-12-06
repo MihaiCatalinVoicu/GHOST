@@ -161,6 +161,10 @@ impl World {
     /// An invite by member `by` and the join material of a new member: its KeyPackage, the
     /// evidence the committer puts in the AAD, and the invite's anchor.
     pub fn invite_and_key_package(&mut self, by: usize) -> Invited {
+        self.invite_and_key_package_expiring(by, self.day + 7)
+    }
+
+    pub fn invite_and_key_package_expiring(&mut self, by: usize, expiry_day: u32) -> Invited {
         let id = self.next_id;
         self.next_id += 1;
         let sponsor = &self.members[by];
@@ -173,7 +177,7 @@ impl World {
                 &WrappedRows(&rows),
                 &g.g_env,
                 g.generation,
-                self.day + 7,
+                expiry_day,
                 0,
                 None,
                 false,

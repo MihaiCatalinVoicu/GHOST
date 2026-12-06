@@ -196,16 +196,21 @@ pub fn in_window(kp_day: u32, commit_day: u32) -> bool {
 pub struct EvidenceFault;
 
 /// Join or restore evidence (§6.2.4 (A)): the reference, a sponsor who is a current member not
-/// removed by this commit and may invite, `sponsor_sig` under the sponsor, `invite_sig` under the
-/// invite key over the KeyPackage.
+/// removed by this commit and may invite, unexpired at the authenticated commit minute,
+/// `sponsor_sig` under the sponsor, `invite_sig` under the invite key over the KeyPackage.
 pub fn verify_admit(
     channel_id: &[u8; 32],
     pre: &PreState,
     removed: &[[u8; 32]],
     ev: &AdmitEvidence,
     kp: &CanonicalKeyPackage,
+    commit_day: u32,
 ) -> Result<(), EvidenceFault> {
-    if ev.kp_ref != kp.kp_ref || !pre.is_member(&ev.sponsor) || removed.contains(&ev.sponsor) {
+    if commit_day > ev.expiry_day
+        || ev.kp_ref != kp.kp_ref
+        || !pre.is_member(&ev.sponsor)
+        || removed.contains(&ev.sponsor)
+    {
         return Err(EvidenceFault);
     }
     let ctx = &pre.context;
@@ -235,6 +240,7 @@ pub fn verify_swap(
     removed: &[[u8; 32]],
     ev: &SwapEvidence,
     kp: &CanonicalKeyPackage,
+    commit_day: u32,
 ) -> Result<(), EvidenceFault> {
     if kp.pseudonym != *key || !pre.is_member(key) || ev.kp_ref() != kp.kp_ref.as_slice() {
         return Err(EvidenceFault);
@@ -244,7 +250,7 @@ pub fn verify_swap(
             if kp.bind.purpose != Purpose::Restore {
                 return Err(EvidenceFault);
             }
-            verify_admit(channel_id, pre, removed, a, kp)
+            verify_admit(channel_id, pre, removed, a, kp, commit_day)
         }
         SwapEvidence::Rejoin {
             generation,
@@ -450,7 +456,7 @@ pub fn summarize(
                         SwapEvidence::Rejoin { .. } => SwapKind::Rejoin,
                         SwapEvidence::Restore(_) => SwapKind::Restore,
                     });
-                    let ok = verify_swap(channel_id, pre, &r.pseudonym, &removed_keys, ev, kp)
+                    let ok = verify_swap(channel_id, pre, &r.pseudonym, &removed_keys, ev, kp, commit_day)
                         .is_ok()
                         && kp.bind.channel_id == *channel_id
                         && in_window(kp.bind.day, commit_day);
@@ -487,7 +493,7 @@ pub fn summarize(
                     let ok = kp.bind.purpose == Purpose::Join
                         && kp.bind.channel_id == *channel_id
                         && in_window(kp.bind.day, commit_day)
-                        && verify_admit(channel_id, pre, &removed_keys, ev, kp).is_ok();
+                        && verify_admit(channel_id, pre, &removed_keys, ev, kp, commit_day).is_ok();
                     if !ok || invite_ids.contains(&ev.invite_id) {
                         fault(CommitReason::Evidence);
                     }
