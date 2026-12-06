@@ -45,6 +45,7 @@ pub mod provider;
 pub mod result;
 pub mod reveal;
 pub mod seal;
+pub mod sponsor_accept;
 #[cfg(feature = "test-vectors")]
 pub mod testvec;
 

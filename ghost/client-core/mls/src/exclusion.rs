@@ -47,12 +47,31 @@ pub enum ExclusionError {
     CountTooLarge,
     WrongChannel,
     WrongPublisher,
+    ZeroListId,
+    ZeroChannel,
     ZeroIdentity,
     ZeroOperation,
     UnknownKind,
     NonCanonical,
     DigestMismatch,
     BadSignature,
+    IdentityMismatch,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExclusionIdentity {
+    pub publisher: [u8; 32],
+    pub list_id: [u8; 16],
+    pub channel: [u8; 32],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ImportDecision {
+    First,
+    Update,
+    Replay,
+    Equivocation,
+    Rollback,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -61,6 +80,7 @@ pub struct ExclusionSnapshot {
     list_id: [u8; 16],
     channel: [u8; 32],
     list_version: u64,
+    package_hash: [u8; 32],
     entries: Vec<ExclusionEntry>,
 }
 
@@ -81,9 +101,41 @@ impl ExclusionSnapshot {
         self.list_version
     }
 
+    pub fn package_hash(&self) -> &[u8; 32] {
+        &self.package_hash
+    }
+
+    pub fn identity(&self) -> ExclusionIdentity {
+        ExclusionIdentity {
+            publisher: self.publisher,
+            list_id: self.list_id,
+            channel: self.channel,
+        }
+    }
+
     pub fn entries(&self) -> &[ExclusionEntry] {
         &self.entries
     }
+}
+
+/// Classify an already-verified snapshot against the caller's already-bound
+/// list identity and highest accepted `(list_version, SHA-256(exact package))`.
+/// This does not persist or accept anything; the caller owns that state.
+pub fn decide_import(
+    snapshot: &ExclusionSnapshot,
+    bound_identity: &ExclusionIdentity,
+    highest_accepted: Option<(u64, [u8; 32])>,
+) -> Result<ImportDecision, ExclusionError> {
+    if snapshot.identity() != *bound_identity {
+        return Err(ExclusionError::IdentityMismatch);
+    }
+    Ok(match highest_accepted {
+        None => ImportDecision::First,
+        Some((version, _hash)) if snapshot.list_version < version => ImportDecision::Rollback,
+        Some((version, _hash)) if snapshot.list_version > version => ImportDecision::Update,
+        Some((_, hash)) if snapshot.package_hash == hash => ImportDecision::Replay,
+        Some(_) => ImportDecision::Equivocation,
+    })
 }
 
 /// Parse and strictly verify one complete exclusion-list snapshot.
@@ -121,8 +173,14 @@ pub fn parse(
 
     let mut list_id = [0; 16];
     list_id.copy_from_slice(&input[33..49]);
+    if list_id == [0; 16] {
+        return Err(ExclusionError::ZeroListId);
+    }
     let mut channel = [0; 32];
     channel.copy_from_slice(&input[49..81]);
+    if channel == [0; 32] {
+        return Err(ExclusionError::ZeroChannel);
+    }
     if &channel != expected_channel {
         return Err(ExclusionError::WrongChannel);
     }
@@ -203,11 +261,13 @@ pub fn parse(
         return Err(ExclusionError::BadSignature);
     }
 
+    let package_hash: [u8; 32] = Sha256::digest(input).into();
     Ok(ExclusionSnapshot {
         publisher,
         list_id,
         channel,
         list_version,
+        package_hash,
         entries,
     })
 }
