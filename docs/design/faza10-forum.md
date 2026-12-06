@@ -972,6 +972,7 @@ All functions are `static native`, take byte arrays and ints, return `code(1) �
 | 18 | `roster(h, channelId, rows)` | members (P, leaf, `box_pk`, `refresh_epoch`), epoch, `epoch_authenticator`, tree hash, **the context's `committers_digest` (S0-15; §19.37 F-S4-2, closed in S5a: Kotlin learns it here, not from a throwaway `inviteBuild` a password channel could never call)** | `STATE_CORRUPT` |
 | 19 | `sweepPast(h, channelId, rows, keepCount)` | change-set (`before_timestamp(UNIX_EPOCH).max_past_epochs(keepCount)`, §8.3) | `STATE_CORRUPT` |
 | 20 | `trialCount(h, channelId, rows, candidateBytes or OWN, heldBlobs[≤ 32], day)` (S0-17) | for CO-3: the candidate settled in memory, every held blob tried under the trial state (each from the post-merge checkpoint), the distinct successor senders (other than the candidate's committer and the member) and whether the candidate's own committer has a message among them (abandonment); **nothing written, no change-set** | `INVALID_COMMIT`, `STATE_CORRUPT` |
+| 21 | `exclusionVerify(package, expectedChannel, expectedIssuer)` (ADR-75/B) | Canonical signed snapshot metadata in `ENCODED`, with format byte, unsigned big-endian version, list ID, entry count and SHA-256 of exact package bytes. Verification is local and stateless. | `NON_CANONICAL`, `NO_FIT`, `BAD_SIGNATURE` |
 
 `MlsResultCodesTest` enumerates the codes; G-M7 includes a compile-time exhaustive `match` over OpenMLS's error enums used, so a variant added at a bump fails the build (F9 G-R7(d)).
 

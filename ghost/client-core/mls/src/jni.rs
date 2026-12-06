@@ -43,6 +43,8 @@
 //! outside the list, every entry marked [`Availability::Exported`] exported by every library it
 //! reads. Function 16 (`revealSeal`/`revealOpen`, slice S9) is exported since S9; its `dmHandle`
 //! argument names a DM context of the same process (the identity key never crosses to Kotlin).
+//! Function 21, `exclusionVerify`, verifies an explicitly selected publisher and channel for an
+//! offline ADR-75/B package and returns fixed metadata only; it performs no import or filtering.
 
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -58,6 +60,7 @@ use crate::canonical::LeafFacts;
 use crate::check::{AddSummary, CommitSummary, RemoveSummary, SwapKind, SwapSummary};
 use crate::content::{Body, ChannelContent, InviteIssued};
 use crate::derive::{InvitePassword, PseudonymSeed, StateKey};
+use crate::exclusion::{parse as parse_exclusion, ExclusionError};
 use crate::ext::{AdmitEvidence, ChannelContext, CommitAad, KpBind, Purpose, SwapEvidence};
 use crate::group::{
     Anchor, ChannelHandle, CommitRequest, ContextKept, EpochKeys, GenerationValues, KeyClass,
@@ -111,6 +114,7 @@ pub const CLOSED_LIST: &[(u8, &str, Availability)] = &[
     (18, "roster", Availability::Exported),
     (19, "sweepPast", Availability::Exported),
     (20, "trialCount", Availability::Exported),
+    (21, "exclusionVerify", Availability::Exported),
 ];
 
 /// The codes each exported function can return besides [`Code::Ok`]: §10.2's protocol codes and
@@ -325,6 +329,10 @@ pub const FUNCTION_CODES: &[(&str, &[Code])] = &[
             Code::StateCorrupt,
             Code::CryptoUnavailable,
         ],
+    ),
+    (
+        "exclusionVerify",
+        &[Code::NonCanonical, Code::NoFit, Code::BadSignature],
     ),
 ];
 
@@ -2618,6 +2626,58 @@ pub fn trial_count(
     Ok(r.into_bytes())
 }
 
+/// fn 21 `exclusionVerify(package, expectedChannel, expectedIssuer)`: verifies an explicitly
+/// selected offline ADR-75/B package and returns one `ENCODED` field containing fixed metadata:
+/// `format_version(1) || list_version(u64be) || list_id(16) || entry_count(u16be) ||
+/// package_sha256(32)`. The standard reply prefix is `code(1)`. No entries are reserialized,
+/// persisted, fetched or filtered here.
+pub fn exclusion_verify(
+    env: &mut JNIEnv,
+    package: &JByteArray,
+    expected_channel: &JByteArray,
+    expected_issuer: &JByteArray,
+) -> MlsResult<Vec<u8>> {
+    let package_len: usize = env
+        .get_array_length(package)
+        .map_err(|_| nc())?
+        .try_into()
+        .map_err(|_| MlsError::new(Code::NoFit))?;
+    if package_len > crate::exclusion::MAX_EXCLUSION_LIST_BYTES {
+        return Err(MlsError::new(Code::NoFit));
+    }
+    let package = bytes(env, package)?;
+    let expected_channel = fixed::<32>(env, expected_channel)?;
+    let expected_issuer = fixed::<32>(env, expected_issuer)?;
+    let metadata = exclusion_metadata(&package, &expected_channel, &expected_issuer)?;
+    let mut reply = Tlv::ok();
+    reply.put(Field::Encoded, &metadata);
+    Ok(reply.into_bytes())
+}
+
+fn exclusion_metadata(
+    package: &[u8],
+    expected_channel: &[u8; 32],
+    expected_issuer: &[u8; 32],
+) -> MlsResult<Vec<u8>> {
+    let snapshot =
+        parse_exclusion(package, expected_channel, Some(expected_issuer)).map_err(|error| {
+            match error {
+                ExclusionError::TooLarge => MlsError::new(Code::NoFit),
+                ExclusionError::WrongChannel
+                | ExclusionError::WrongPublisher
+                | ExclusionError::BadSignature => MlsError::new(Code::BadSignature),
+                _ => MlsError::new(Code::NonCanonical),
+            }
+        })?;
+    let mut out = Vec::with_capacity(1 + 8 + 16 + 2 + 32);
+    out.push(crate::exclusion::EXCLUSION_LIST_VERSION);
+    out.extend_from_slice(&snapshot.list_version().to_be_bytes());
+    out.extend_from_slice(snapshot.list_id());
+    out.extend_from_slice(&(snapshot.entries().len() as u16).to_be_bytes());
+    out.extend_from_slice(snapshot.package_hash());
+    Ok(out)
+}
+
 /// The JNI-typed shims `export_jni!` points its entry points at: each converts nothing and runs
 /// its body under [`guarded`].
 pub mod entry {
@@ -3020,6 +3080,19 @@ pub mod entry {
     ) -> jbyteArray {
         guarded(&mut env, |env| {
             super::trial_count(env, h, &a, &b, kind, &c, &d, day)
+        })
+    }
+
+    /// `exclusionVerify` (fn 21).
+    pub fn exclusion_verify<'l>(
+        mut env: JNIEnv<'l>,
+        _c: JClass<'l>,
+        package: JByteArray<'l>,
+        expected_channel: JByteArray<'l>,
+        expected_issuer: JByteArray<'l>,
+    ) -> jbyteArray {
+        guarded(&mut env, |env| {
+            super::exclusion_verify(env, &package, &expected_channel, &expected_issuer)
         })
     }
 }
@@ -3456,11 +3529,32 @@ macro_rules! export_jni {
         ) -> ::jni::sys::jbyteArray {
             $crate::jni::entry::trial_count(env, class, h, a, b, kind, c, d, day)
         }
+
+        /// `MlsNative.exclusionVerify` (fn 21).
+        #[no_mangle]
+        pub extern "system" fn Java_org_ghost_crypto_bridge_MlsNative_exclusionVerify<'l>(
+            env: ::jni::JNIEnv<'l>,
+            class: ::jni::objects::JClass<'l>,
+            package: ::jni::objects::JByteArray<'l>,
+            expected_channel: ::jni::objects::JByteArray<'l>,
+            expected_issuer: ::jni::objects::JByteArray<'l>,
+        ) -> ::jni::sys::jbyteArray {
+            $crate::jni::entry::exclusion_verify(
+                env,
+                class,
+                package,
+                expected_channel,
+                expected_issuer,
+            )
+        }
     };
 }
 
 #[cfg(test)]
 mod tests {
+    use ed25519_dalek::{Signer, SigningKey};
+    use sha2::{Digest, Sha256};
+
     use super::*;
     use crate::result::CommitReason;
 
@@ -3476,6 +3570,75 @@ mod tests {
             .collect();
         names.sort_unstable();
         names
+    }
+
+    fn exclusion_package(key: &SigningKey, channel: [u8; 32]) -> Vec<u8> {
+        let mut entries = vec![1u8];
+        entries.extend_from_slice(&[9; 32]);
+        let mut body = Vec::new();
+        body.push(1);
+        body.extend_from_slice(&key.verifying_key().to_bytes());
+        body.extend_from_slice(&[7; 16]);
+        body.extend_from_slice(&channel);
+        body.extend_from_slice(&7u64.to_be_bytes());
+        body.extend_from_slice(&1u16.to_be_bytes());
+        body.extend_from_slice(&Sha256::digest(&entries));
+        body.extend_from_slice(&entries);
+        let mut signed = crate::exclusion::EXCLUSION_LIST_DOMAIN.to_vec();
+        signed.extend_from_slice(&body);
+        body.extend_from_slice(&key.sign(&signed).to_bytes());
+        body
+    }
+
+    #[test]
+    fn exclusion_verify_returns_only_verified_fixed_metadata() {
+        let key = SigningKey::from_bytes(&[11; 32]);
+        let channel = [12; 32];
+        let package = exclusion_package(&key, channel);
+        let metadata =
+            exclusion_metadata(&package, &channel, &key.verifying_key().to_bytes()).unwrap();
+        assert_eq!(metadata.len(), 59);
+        assert_eq!(metadata[0], 1);
+        assert_eq!(u64::from_be_bytes(metadata[1..9].try_into().unwrap()), 7);
+        assert_eq!(&metadata[9..25], &[7; 16]);
+        assert_eq!(u16::from_be_bytes(metadata[25..27].try_into().unwrap()), 1);
+        let package_hash: [u8; 32] = Sha256::digest(&package).into();
+        assert_eq!(&metadata[27..], &package_hash);
+    }
+
+    #[test]
+    fn exclusion_verify_refuses_malformed_size_tampering_and_untrusted_issuer() {
+        let key = SigningKey::from_bytes(&[13; 32]);
+        let channel = [14; 32];
+        let package = exclusion_package(&key, channel);
+        assert_eq!(
+            exclusion_metadata(&package, &channel, &[15; 32])
+                .err()
+                .map(|e| e.code),
+            Some(Code::BadSignature)
+        );
+        assert_eq!(
+            exclusion_metadata(&package[..100], &channel, &key.verifying_key().to_bytes())
+                .err()
+                .map(|e| e.code),
+            Some(Code::NonCanonical)
+        );
+        let mut tampered = package.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert_eq!(
+            exclusion_metadata(&tampered, &channel, &key.verifying_key().to_bytes())
+                .err()
+                .map(|e| e.code),
+            Some(Code::BadSignature)
+        );
+        let oversized = vec![0u8; crate::exclusion::MAX_EXCLUSION_LIST_BYTES + 1];
+        assert_eq!(
+            exclusion_metadata(&oversized, &channel, &key.verifying_key().to_bytes())
+                .err()
+                .map(|e| e.code),
+            Some(Code::NoFit)
+        );
     }
 
     /// Every JNI symbol the export macro writes, read from this file: the name after the prefix
@@ -3522,8 +3685,8 @@ mod tests {
         assert_eq!(emitted, expected);
         assert_eq!(
             emitted.len(),
-            27,
-            "§10.2 lists 27 names: the 25 of S2b plus function 16's two (S9)"
+            28,
+            "§10.2 plus ADR-75/B lists 28 names: the 25 of S2b, function 16's two (S9), and exclusionVerify"
         );
     }
 
@@ -3538,7 +3701,7 @@ mod tests {
             count,
             "a name appears twice on the closed list"
         );
-        for number in 1..=20u8 {
+        for number in 1..=21u8 {
             assert!(
                 CLOSED_LIST.iter().any(|(n, _, _)| *n == number),
                 "function {number} of §10.2 is missing from the closed list"

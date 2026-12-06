@@ -353,4 +353,13 @@ object MlsNative {
         held: ByteArray,
         day: Int,
     ): ByteArray?
+
+    // ADR-75/B: stateless verification bound to the local channel and expected issuer.
+    @JvmStatic
+    @JvmName("exclusionVerify")
+    internal external fun exclusionVerify(
+        signedPackage: ByteArray,
+        expectedChannel: ByteArray,
+        expectedIssuer: ByteArray,
+    ): ByteArray?
 }

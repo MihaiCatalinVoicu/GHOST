@@ -1162,5 +1162,30 @@ class ChannelCrypto private constructor(private val handle: Long) {
                 else -> mlsUnexpected(reply.code, "contentDecode")
             }
         }
+
+        /** ADR-75/B. A result validates only the file; the caller obtains user consent separately. */
+        fun verifyExclusion(
+            signedPackage: ByteArray,
+            expectedChannel: ByteArray,
+            expectedIssuer: ByteArray,
+        ): MlsOutcome<ChannelExclusionSnapshot> {
+            if (signedPackage.size > ChannelExclusionSnapshot.MAX_PACKAGE_BYTES) {
+                return MlsOutcome.Refused(MlsRefusal(MlsCode.NO_FIT, null, null))
+            }
+            val canonical = signedPackage.copyOf()
+            val channel = expectedChannel.copyOf()
+            val issuer = expectedIssuer.copyOf()
+            val reply = mlsCall { MlsNative.exclusionVerify(canonical, channel, issuer) }
+            return when (reply.code) {
+                MlsCode.OK -> MlsOutcome.Ok(
+                    ChannelExclusionSnapshot.verified(canonical, channel, issuer, reply.fields.bytes(MlsField.ENCODED)),
+                )
+                MlsCode.NON_CANONICAL, MlsCode.BAD_SIGNATURE, MlsCode.NO_FIT, MlsCode.CRYPTO_UNAVAILABLE -> {
+                    canonical.fill(0)
+                    refused(reply)
+                }
+                else -> mlsUnexpected(reply.code, "exclusionVerify")
+            }
+        }
     }
 }

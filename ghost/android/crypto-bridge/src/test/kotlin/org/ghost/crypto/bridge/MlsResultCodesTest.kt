@@ -116,7 +116,7 @@ class MlsResultCodesTest {
                     .map { spelling[it.groupValues[1]] ?: error("no name() arm for ${it.groupValues[1]}") }
                     .toSet()
             }
-        assertEquals("FUNCTION_CODES has a row per exported function", 27, declared.size)
+        assertEquals("FUNCTION_CODES has a row per exported function", 28, declared.size)
 
         val dir = File("src/main/kotlin/org/ghost/crypto/bridge").canonicalFile
         val arms = LinkedHashMap<String, Set<String>>()
@@ -173,7 +173,7 @@ class MlsResultCodesTest {
             assertEquals("${m.groupValues[1]} returns a byte array", "jbyteArray", m.groupValues[3])
             m.groupValues[1] to types.drop(2).map { jvm[it] ?: error("${m.groupValues[1]}: unmapped JNI type $it") }
         }
-        assertEquals(27, exported.size)
+        assertEquals(28, exported.size)
         val natives = MlsNative::class.java.declaredMethods.filter { java.lang.reflect.Modifier.isNative(it.modifiers) }
         assertEquals(exported.keys, natives.map { it.name }.toSet())
         for (method in natives) {
