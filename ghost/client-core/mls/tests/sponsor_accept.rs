@@ -1,7 +1,9 @@
-use ghost_client_mls::derive::{PseudonymSeed, StateKey};
+use ghost_client_mls::derive::{committers_digest, PseudonymSeed, StateKey};
+use ghost_client_mls::ext::AdmitEvidence;
 use ghost_client_mls::join::{InviteCandidate, JoinAuth, RequestType};
 use ghost_client_mls::sponsor_accept::{
-    request_hash, sign, verify, AdmissionBinding, SponsoredRequest, PROOF_BYTES,
+    request_hash, sign, verify, verify_attachment, AdmissionBinding, CommittedAdmission,
+    SponsoredRequest, PROOF_BYTES,
 };
 use ghost_client_mls::{ChannelHandle, Code, MlsContext, MlsError};
 
@@ -179,7 +181,7 @@ fn independent_join_vector_matches_the_native_signer_and_verified_request() {
         invite_pk: candidate.invite_pk,
         sponsor: channel.pseudonym(),
         joiner: verified.key_package.pseudonym,
-        kp_ref: verified.key_package.kp_ref.try_into().unwrap(),
+        kp_ref: verified.key_package.kp_ref.as_slice().try_into().unwrap(),
         request_hash: request_hash(&body),
         request_type: SponsoredRequest::Join,
         committers_digest: [6; 32],
@@ -190,4 +192,46 @@ fn independent_join_vector_matches_the_native_signer_and_verified_request() {
         proof
     );
     assert_eq!(verify(&proof, &binding), Ok(DECISION));
+
+    let evidence = AdmitEvidence {
+        kp_ref: binding.kp_ref.to_vec(),
+        invite_id: binding.invite_id,
+        invite_pk: binding.invite_pk,
+        expiry_day: 20_732,
+        sponsor: binding.sponsor,
+        sponsor_sig: vector_field(join, "sponsor_sig", "sponsor_sig")
+            .try_into()
+            .unwrap(),
+        invite_sig: vector_field(join, "join_request", "invite_sig")
+            .try_into()
+            .unwrap(),
+    };
+    let real_context = ghost_client_mls::ext::ChannelContext::decode(&vector_field(
+        join,
+        "channel_context",
+        "initial",
+    ))
+    .expect("canonical channel context vector");
+    let binding = AdmissionBinding {
+        committers_digest: committers_digest(&channel_id, &real_context.committers).unwrap(),
+        ..binding
+    };
+    let admitted_key_package = &verified.key_package;
+    let mut admission = CommittedAdmission {
+        context: &real_context,
+        current_generation: binding.generation,
+        invite_evidence: &evidence,
+        added_key_package: admitted_key_package,
+        request_type: SponsoredRequest::Join,
+    };
+    let proof = sign(&channel, &DECISION, &binding).unwrap();
+    assert_eq!(
+        verify_attachment(&context, &admission, &body, &proof),
+        Ok(DECISION)
+    );
+    admission.current_generation += 1;
+    assert_eq!(
+        verify_attachment(&context, &admission, &body, &proof),
+        Err(MlsError::new(Code::InvalidEvidence))
+    );
 }

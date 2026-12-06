@@ -381,6 +381,32 @@ fn a_restore_swap_rotates_and_the_restored_device_joins() {
         sponsor_sig: inv.issued.sponsor_sig,
         invite_sig,
     };
+    let active = owner.ctx.roster(&owner.ch, &WrappedRows(&rows), w.day).unwrap().context;
+    let binding = ghost_client_mls::sponsor_accept::AdmissionBinding {
+        channel_id: w.channel_id,
+        generation: g.generation,
+        invite_id: ev.invite_id,
+        invite_pk: ev.invite_pk,
+        sponsor: ev.sponsor,
+        joiner: p,
+        kp_ref: ev.kp_ref.as_slice().try_into().unwrap(),
+        request_hash: ghost_client_mls::sponsor_accept::request_hash(&body),
+        request_type: ghost_client_mls::sponsor_accept::SponsoredRequest::Restore,
+        committers_digest: ghost_client_mls::derive::committers_digest(&w.channel_id, &active.committers).unwrap(),
+    };
+    let decision_id = [1; 16];
+    let approval = ghost_client_mls::sponsor_accept::sign(&owner.ch, &decision_id, &binding).unwrap();
+    let attachment = ghost_client_mls::sponsor_accept::CommittedAdmission {
+        context: &active,
+        current_generation: g.generation,
+        invite_evidence: &ev,
+        added_key_package: &v.key_package,
+        request_type: ghost_client_mls::sponsor_accept::SponsoredRequest::Restore,
+    };
+    assert_eq!(
+        ghost_client_mls::sponsor_accept::verify_attachment(&owner.ctx, &attachment, &body, &approval),
+        Ok(decision_id),
+    );
     let mut req = w.request(0);
     req.swaps
         .push((p, kp.key_package.clone(), SwapEvidence::Restore(ev)));

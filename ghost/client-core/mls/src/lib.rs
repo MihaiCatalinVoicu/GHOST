@@ -37,6 +37,7 @@ pub mod exclusion;
 pub mod ext;
 pub mod group;
 pub mod invite;
+pub mod moderation_case;
 #[cfg(feature = "jni-bridge")]
 pub mod jni;
 pub mod join;
