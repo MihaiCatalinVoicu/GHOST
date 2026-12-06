@@ -1,0 +1,709 @@
+diff --git a/ghost/android/app/src/main/kotlin/org/ghost/app/MessagingWiring.kt b/ghost/android/app/src/main/kotlin/org/ghost/app/MessagingWiring.kt
+--- a/ghost/android/app/src/main/kotlin/org/ghost/app/MessagingWiring.kt
++++ b/ghost/android/app/src/main/kotlin/org/ghost/app/MessagingWiring.kt
+@@ -74,13 +74,16 @@
+     fun localScopes(contactId: ByteArray, includeMedia: Boolean): List<ByteArray> = emptyList()
+     fun localPending(contactId: ByteArray, limit: Int, includeMedia: Boolean): List<org.ghost.messaging.engine.LocalDmEnvelope> = emptyList()
+     fun localPendingScope(scope: ByteArray, limit: Int = 32): List<org.ghost.messaging.engine.LocalDmEnvelope> = emptyList()
++    fun localForwardMedia(scopes: List<ByteArray>, custodyIds: List<ByteArray>, expiry: Long, bytes: Long, objects: Long):
++        List<org.ghost.messaging.engine.LocalDmEnvelope> = emptyList()
+     fun depositLocal(namespace: org.ghost.sync.api.NamespaceId, ciphertext: ByteArray, expiryEpochSeconds: Long): Boolean = false
+     fun depositLocalOutcome(namespace: org.ghost.sync.api.NamespaceId, ciphertext: ByteArray,
+-        expiryEpochSeconds: Long, localObjectId: ByteArray, direct: Boolean): org.ghost.sync.api.LocalDepositOutcome =
++        expiryEpochSeconds: Long, localObjectId: ByteArray, direct: Boolean, forwarded: Boolean): org.ghost.sync.api.LocalDepositOutcome =
+         org.ghost.sync.api.LocalDepositOutcome.REFUSED
+     fun depositGateway(namespace: org.ghost.sync.api.NamespaceId, ciphertext: ByteArray, expiryEpochSeconds: Long): Boolean = false
+     fun markLocalDelivered(operationId: ByteArray, mediaContact: ByteArray?, mediaScope: ByteArray?): Boolean = false
+     fun retainedLocalMedia(namespace: org.ghost.sync.api.NamespaceId, ciphertext: ByteArray, localObjectId: ByteArray): Boolean = false
++    fun retainedForwardInbox(namespace: org.ghost.sync.api.NamespaceId, ciphertext: ByteArray, localObjectId: ByteArray): Boolean = false
+ 
+     /** DR-04/ADR-69: unavailable stacks cannot activate introduction traffic. */
+     fun activateIntroTicket(ticketId: ByteArray, today: Int): Boolean = false
+@@ -126,6 +129,8 @@
+     override fun localScopes(contactId: ByteArray, includeMedia: Boolean) = runtime.localScopes(contactId, includeMedia)
+     override fun localPending(contactId: ByteArray, limit: Int, includeMedia: Boolean) = runtime.localPending(contactId, limit, includeMedia)
+     override fun localPendingScope(scope: ByteArray, limit: Int) = runtime.localPendingScope(scope, limit)
++    override fun localForwardMedia(scopes: List<ByteArray>, custodyIds: List<ByteArray>, expiry: Long, bytes: Long, objects: Long) =
++        runtime.localForwardMedia(scopes, custodyIds, expiry, bytes, objects)
+     override fun depositLocal(namespace: org.ghost.sync.api.NamespaceId, ciphertext: ByteArray, expiryEpochSeconds: Long) =
+         runtime.depositLocal(namespace, ciphertext, expiryEpochSeconds)
+     override fun depositLocalOutcome(
+@@ -134,13 +139,16 @@
+         expiryEpochSeconds: Long,
+         localObjectId: ByteArray,
+         direct: Boolean,
+-    ) = runtime.depositLocalOutcome(namespace, ciphertext, expiryEpochSeconds, localObjectId, direct)
++        forwarded: Boolean,
++    ) = runtime.depositLocalOutcome(namespace, ciphertext, expiryEpochSeconds, localObjectId, direct, forwarded)
+     override fun depositGateway(namespace: org.ghost.sync.api.NamespaceId, ciphertext: ByteArray, expiryEpochSeconds: Long) =
+         runtime.depositGateway(namespace, ciphertext, expiryEpochSeconds)
+     override fun markLocalDelivered(operationId: ByteArray, mediaContact: ByteArray?, mediaScope: ByteArray?) =
+         runtime.markLocalDelivered(operationId, mediaContact, mediaScope)
+     override fun retainedLocalMedia(namespace: org.ghost.sync.api.NamespaceId, ciphertext: ByteArray, localObjectId: ByteArray) =
+         runtime.retainedLocalMedia(namespace, ciphertext, localObjectId)
++    override fun retainedForwardInbox(namespace: org.ghost.sync.api.NamespaceId, ciphertext: ByteArray, localObjectId: ByteArray) =
++        runtime.retainedForwardInbox(namespace, ciphertext, localObjectId)
+     override fun activateIntroTicket(ticketId: ByteArray, today: Int) = runtime.activateIntroTicket(ticketId, today)
+     override fun sendIntroRequest(requestId: ByteArray, today: Int) = runtime.sendIntroRequest(requestId, today)
+     override fun sendIntroAcceptance(requestId: ByteArray, today: Int) = runtime.sendIntroAcceptance(requestId, today)
+@@ -272,6 +280,10 @@
+     fun localPendingScope(scope: ByteArray, limit: Int = 32): List<org.ghost.messaging.engine.LocalDmEnvelope> =
+         stack?.takeUnless { locked || wiped }?.localPendingScope(scope, limit) ?: emptyList()
+ 
++    fun localForwardMedia(scopes: List<ByteArray>, custodyIds: List<ByteArray>, expiry: Long, bytes: Long, objects: Long):
++        List<org.ghost.messaging.engine.LocalDmEnvelope> =
++        stack?.takeUnless { locked || wiped }?.localForwardMedia(scopes, custodyIds, expiry, bytes, objects).orEmpty()
++
+     fun depositLocal(namespace: org.ghost.sync.api.NamespaceId, ciphertext: ByteArray, expiryEpochSeconds: Long): Boolean =
+         stack?.takeUnless { locked || wiped }?.depositLocal(namespace, ciphertext, expiryEpochSeconds) == true
+ 
+@@ -281,9 +293,10 @@
+         expiryEpochSeconds: Long,
+         localObjectId: ByteArray,
+         direct: Boolean = false,
++        forwarded: Boolean = false,
+     ): org.ghost.sync.api.LocalDepositOutcome =
+         stack?.takeUnless { locked || wiped }
+-            ?.depositLocalOutcome(namespace, ciphertext, expiryEpochSeconds, localObjectId, direct)
++            ?.depositLocalOutcome(namespace, ciphertext, expiryEpochSeconds, localObjectId, direct, forwarded)
+             ?: org.ghost.sync.api.LocalDepositOutcome.REFUSED
+ 
+     fun depositGateway(namespace: org.ghost.sync.api.NamespaceId, ciphertext: ByteArray, expiryEpochSeconds: Long): Boolean =
+@@ -297,6 +310,9 @@
+ 
+     fun retainedLocalMedia(namespace: org.ghost.sync.api.NamespaceId, ciphertext: ByteArray, localObjectId: ByteArray): Boolean =
+         stack?.takeUnless { locked || wiped }?.retainedLocalMedia(namespace, ciphertext, localObjectId) == true
++
++    fun retainedForwardInbox(namespace: org.ghost.sync.api.NamespaceId, ciphertext: ByteArray, localObjectId: ByteArray): Boolean =
++        stack?.takeUnless { locked || wiped }?.retainedForwardInbox(namespace, ciphertext, localObjectId) == true
+ 
+     /** What every context open asks on the actor, in the turn that would open it. */
+     private fun contextWanted(): Boolean = !locked && !wiped
+diff --git a/ghost/android/app/src/lab/kotlin/org/ghost/app/LocalMeshService.kt b/ghost/android/app/src/lab/kotlin/org/ghost/app/LocalMeshService.kt
+--- a/ghost/android/app/src/lab/kotlin/org/ghost/app/LocalMeshService.kt
++++ b/ghost/android/app/src/lab/kotlin/org/ghost/app/LocalMeshService.kt
+@@ -449,28 +449,39 @@
+     private fun sendOriginForwarding(session: MeshLinkSession, own: MeshOwnDevice, peer: MeshDevice,
+         sql: SqlExecutor, sent: MutableSet<String>) {
+         book.forwardGrants(sql, own.public.deviceId, peer.deviceId, now()).forEach { grant ->
+-            grant.scope.forEach { scope ->
+-                messaging.localPendingScope(scope).forEach { envelope ->
+-                    val inner = envelope.operationId.toByteArray()
+-                    val key = java.util.Base64.getEncoder().encodeToString(inner)
+-                    if (key in sent) return@forEach
+-                    val outer = ByteArray(16).also(random::nextBytes)
+-                    val expiry = minOf(envelope.expiryEpochSeconds, grant.expiry)
+-                    val proofs = own.objectProofs(crypto, grant.id, scope, inner, expiry,
+-                        envelope.ciphertext, outer, 0) ?: return@forEach
+-                    val encoded = crypto.encodeObject(outer, grant.id, 0, inner, expiry, scope,
+-                        envelope.ciphertext, proofs) ?: return@forEach
+-                    if (!store.authorizeAndRegisterDeliveryAttempt(sql, grant.id, encoded.size.toLong(), now(),
+-                        inner, peer.deviceId, own.public.deviceId, outer, outer, session.transcriptHash, expiry)
+-                    ) return@forEach
+-                    pendingDeliveries[java.util.Base64.getEncoder().encodeToString(outer)] = PendingDelivery(inner, grant.id)
+-                    try {
+-                        session.sendFrame(MeshFrame(MeshFrame.Type.OBJECT, encoded))
+-                        sent += key
+-                    } catch (e: Exception) {
+-                        pendingDeliveries.remove(java.util.Base64.getEncoder().encodeToString(outer))
+-                        throw e
+-                    }
++            val transferMedia = grant.scope.size == 3 && store.policy(sql).mode == MeshPolicy.Mode.LOCAL_ONLY
++            val custody = if (transferMedia) {
++                store.originCustodyIds(sql, peer.deviceId, grant.id, own.public.deviceId, now())
++            } else emptyList()
++            val held = custody.mapTo(HashSet()) { org.ghost.sync.api.OperationId(it) }
++            val media = if (transferMedia) {
++                messaging.localForwardMedia(grant.scope, custody, grant.expiry, grant.bytesTotal, grant.objectsTotal)
++            } else emptyList()
++            val ordinary = grant.scope.flatMap { messaging.localPendingScope(it) }
++            (ordinary + media).forEach send@{ envelope ->
++                val scope = envelope.namespace.toByteArray()
++                if (live.get() !== session || !grant.permits(scope) || envelope.operationId in held) return@send
++                val inner = envelope.operationId.toByteArray()
++                val key = java.util.Base64.getEncoder().encodeToString(inner)
++                if (key in sent) return@send
++                val outer = ByteArray(16).also(random::nextBytes)
++                val expiry = minOf(envelope.expiryEpochSeconds, grant.expiry)
++                val ciphertext = envelope.ciphertext
++                val proofs = own.objectProofs(crypto, grant.id, scope, inner, expiry,
++                    ciphertext, outer, 0) ?: return@send
++                val encoded = crypto.encodeObject(outer, grant.id, 0, inner, expiry,
++                    scope, ciphertext, proofs) ?: return@send
++                if (!store.authorizeAndRegisterDeliveryAttempt(sql, grant.id, encoded.size.toLong(), now(),
++                    inner, peer.deviceId, own.public.deviceId, outer, outer, session.transcriptHash, expiry)
++                ) return@send
++                val outerKey = java.util.Base64.getEncoder().encodeToString(outer)
++                pendingDeliveries[outerKey] = PendingDelivery(inner, grant.id)
++                try {
++                    session.sendFrame(MeshFrame(MeshFrame.Type.OBJECT, encoded))
++                    sent += key
++                } catch (e: Exception) {
++                    pendingDeliveries.remove(outerKey)
++                    throw e
+                 }
+             }
+         }
+@@ -550,7 +561,12 @@
+         val ownScopes = messaging.ownLocalScopes(includeMedia = true)
+         val ownMedia = ownScopes.getOrNull(2)
+         val isMedia = ownMedia != null && ownMedia.contentEquals(opened.recipientScope)
+-        if (isMedia && grant.operation != MeshGrantData.Operation.COMMUNICATE) return
++        val exactMediaForwardGrant = grant.operation == MeshGrantData.Operation.FORWARD &&
++            ownScopes.size == 3 && grant.scope.size == 3 && ownScopes.all(grant::permits)
++        val finalMediaForward = exactMediaForwardGrant && opened.hopCount > 0 &&
++            !origin.deviceId.contentEquals(peer.deviceId) && book.verifiedOrigin(sql, origin) &&
++            store.policy(sql).mode == MeshPolicy.Mode.LOCAL_ONLY
++        if (isMedia && grant.operation != MeshGrantData.Operation.COMMUNICATE && !finalMediaForward) return
+         if (grant.operation == MeshGrantData.Operation.GATEWAY) {
+             val policy = store.policy(sql)
+             if (policy.mode != MeshPolicy.Mode.HYBRID || !policy.gateway || !policy.clockTrusted ||
+@@ -585,7 +601,7 @@
+         }
+         if (grant.operation == MeshGrantData.Operation.FORWARD) {
+             if (!org.ghost.transport.local.MeshForwarding.admits(crypto, opened, grant, now())) return
+-            val finalDelivery = messaging.ownLocalScopes().any { it.contentEquals(opened.recipientScope) }
++            val finalDelivery = isMedia || ownScopes.take(2).any { it.contentEquals(opened.recipientScope) }
+             if (!finalDelivery && !store.mayForward(sql)) return
+             if (!finalDelivery) {
+                 val originProof = frame.payload.copyOfRange(frame.payload.size - 128, frame.payload.size - 64)
+@@ -600,12 +616,12 @@
+                         !store.authorizeAndCharge(sql, grant.id, frame.payload.size.toLong(), now())
+                     ) return@withAckLease
+                     LocalCustodyAck.commit(
+-                        admit = { store.enqueueOutcome(sql, queued, now()) },
++                        admit = { store.enqueueOutcome(sql, queued, now(), allowNewOuter = grant.scope.size == 3) },
+                         guard = ackGuard,
+                         prevalid = { commonAckValid(session, sql, grant, opened.recipientScope, opened.innerExpiry) },
+                         valid = {
+                             commonAckValid(session, sql, grant, opened.recipientScope, opened.innerExpiry) &&
+-                                store.custodyAdmissionCurrent(sql, queued, now())
++                                store.custodyAdmissionCurrent(sql, queued, now(), allowNewOuter = grant.scope.size == 3)
+                         },
+                         sign = {
+                             val unsigned = org.ghost.transport.local.CustodyAckWire(opened.outerId, opened.grantId,
+@@ -632,7 +648,8 @@
+                 deposit = {
+                     messaging.depositLocalOutcome(
+                         NamespaceId(opened.recipientScope), opened.ciphertext, opened.innerExpiry, opened.innerId,
+-                        direct = grant.operation == MeshGrantData.Operation.COMMUNICATE,
++                        direct = grant.operation == MeshGrantData.Operation.COMMUNICATE || finalMediaForward,
++                        forwarded = finalMediaForward,
+                     )
+                 },
+                 guard = ackGuard,
+@@ -641,6 +658,8 @@
+                     commonAckValid(session, sql, grant, opened.recipientScope, opened.innerExpiry) &&
+                         (store.deliveryAdmissionCurrent(sql, opened.recipientScope, opened.ciphertext, opened.innerId) ||
+                             (isMedia && messaging.retainedLocalMedia(
++                                NamespaceId(opened.recipientScope), opened.ciphertext, opened.innerId,
++                            )) || (finalMediaForward && messaging.retainedForwardInbox(
+                                 NamespaceId(opened.recipientScope), opened.ciphertext, opened.innerId,
+                             )))
+                 },
+@@ -666,12 +685,28 @@
+         val ack = org.ghost.transport.local.CustodyAckWire.parse(frame.payload)
+         val session = live.get() ?: return
+         val sql = database() ?: return
+-        val queued = store.queuedForAttempt(sql, ack.outerId, peer.deviceId) ?: return
+-        val outgoing = book.forwardGrant(sql, own.public.deviceId, peer.deviceId, queued.recipientScope, now()) ?: return
+-        if (!ack.grantId.contentEquals(outgoing.id) || ack.hopCount != queued.hopCount + 1 ||
+-            !ack.transcriptHash.contentEquals(session.transcriptHash) ||
++        if (!ack.transcriptHash.contentEquals(session.transcriptHash) ||
+             !crypto.verifyAck(MeshCrypto.AckKind.CUSTODY, frame.payload, peer.rolePublic)
+         ) return
++        val queued = store.queuedForAttempt(sql, ack.outerId, peer.deviceId)
++        if (queued == null) {
++            val grant = book.grant(sql, ack.grantId, now()) ?: return
++            if (ack.hopCount != 0 || grant.operation != MeshGrantData.Operation.FORWARD ||
++                grant.scope.size != 3 || !grant.issuerDevice.contentEquals(own.public.deviceId) ||
++                !grant.recipientDevice.contentEquals(peer.deviceId) || !messaging.localMeshAckAllowed()
++            ) return
++            val key = java.util.Base64.getEncoder().encodeToString(ack.outerId)
++            val pending = pendingDeliveries[key] ?: return
++            if (!pending.grantId.contentEquals(ack.grantId)) return
++            val receipt = org.ghost.mesh.store.Receipt(pending.innerId, org.ghost.mesh.store.Receipt.Kind.CUSTODY,
++                peer.deviceId, ack.outerId, ack.transcriptHash, ack.signature, now())
++            if (store.recordOriginCustody(sql, receipt, ack.grantId, own.public.deviceId)) {
++                pendingDeliveries.remove(key, pending)
++            }
++            return
++        }
++        val outgoing = book.forwardGrant(sql, own.public.deviceId, peer.deviceId, queued.recipientScope, now()) ?: return
++        if (!ack.grantId.contentEquals(outgoing.id) || ack.hopCount != queued.hopCount + 1) return
+         val receipt = org.ghost.mesh.store.Receipt(queued.innerId, org.ghost.mesh.store.Receipt.Kind.CUSTODY,
+             peer.deviceId, ack.outerId, ack.transcriptHash, ack.signature, now())
+         store.recordTransferCustody(sql, receipt, peer.deviceId)
+diff --git a/ghost/android/app/src/lab/kotlin/org/ghost/app/MeshDeviceBook.kt b/ghost/android/app/src/lab/kotlin/org/ghost/app/MeshDeviceBook.kt
+--- a/ghost/android/app/src/lab/kotlin/org/ghost/app/MeshDeviceBook.kt
++++ b/ghost/android/app/src/lab/kotlin/org/ghost/app/MeshDeviceBook.kt
+@@ -44,6 +44,10 @@
+             !it.deviceId.contentEquals(peer.deviceId) && !it.deviceId.contentEquals(own.deviceId)
+         }.distinctBy { java.util.Base64.getEncoder().encodeToString(it.rolePublic) }
+             .map { MeshDevice(it.identityPublic, it.rolePublic, it.deviceId, it.epoch) }.toList()
++
++    fun verifiedOrigin(sql: SqlExecutor, origin: MeshDevice): Boolean =
++        store.verifiedDevices(sql).any { it.deviceId.contentEquals(origin.deviceId) &&
++            messaging.localScopes(it.contactId).isNotEmpty() }
+ 
+     fun own(contactId: ByteArray): MeshOwnDevice? {
+         // A device-only bootstrap QR must be possible before the peer device is known.
+diff --git a/ghost/android/app/src/lab/kotlin/org/ghost/app/ui/MeshGatewayAdapter.kt b/ghost/android/app/src/lab/kotlin/org/ghost/app/ui/MeshGatewayAdapter.kt
+--- a/ghost/android/app/src/lab/kotlin/org/ghost/app/ui/MeshGatewayAdapter.kt
++++ b/ghost/android/app/src/lab/kotlin/org/ghost/app/ui/MeshGatewayAdapter.kt
+@@ -75,7 +75,9 @@
+             }
+             val destinationScopes = if (operation == org.ghost.transport.local.MeshGrantData.Operation.FORWARD) {
+                 val destination = destinationContactId ?: return@runCatching null
+-                app.messagingWiring.localScopes(unhex(destination)).takeIf { it.isNotEmpty() } ?: return@runCatching null
++                app.messagingWiring.localScopes(
++                    unhex(destination), includeMedia = policy?.mode == MeshPolicy.Mode.LOCAL_ONLY,
++                ).takeIf { it.isNotEmpty() } ?: return@runCatching null
+             } else null
+             val grant = if (peerKnown) {
+                 app.meshDevices.prepareGrant(id, System.currentTimeMillis() / 1_000L, operation, destinationScopes) ?:
+diff --git a/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/MediaSteps.kt b/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/MediaSteps.kt
+--- a/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/MediaSteps.kt
++++ b/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/MediaSteps.kt
+@@ -6,6 +6,8 @@
+ import org.ghost.media.send.MediaFeeder
+ import org.ghost.media.send.MediaOpId
+ import org.ghost.media.store.MediaBlob
++import org.ghost.media.store.CiphertextFiles
++import org.ghost.media.store.CiphertextFilesException
+ import org.ghost.media.store.MediaDescriptor
+ import org.ghost.media.store.MediaKind
+ import org.ghost.media.store.MediaLimits
+@@ -29,7 +31,9 @@
+ import org.ghost.sync.api.InsufficientReplicasException
+ import org.ghost.sync.api.NamespaceId
+ import org.ghost.sync.api.Outcome
++import org.ghost.sync.api.OperationId
+ import org.ghost.sync.api.SyncDatabase
++import java.security.MessageDigest
+ 
+ /**
+  * The sender half of the media state machines (Phase 11 design §13.5): **MEDIA-COMMIT**,
+@@ -607,6 +611,80 @@
+         return accepted
+     }
+ 
++    /**
++     * Offers committed fragments for an explicit forward grant covering the destination's inbox
++     * and media namespace. Only custody by this grant's peer can make the descriptor ready here.
++     * Tor and direct-delivery outcomes retain their own state, including the sender's delivery UI.
++     */
++    fun forwardBatch(
++        scopes: List<ByteArray>,
++        inCustody: Set<OperationId>,
++        grantExpiry: Long,
++        grantBytes: Long,
++        grantObjects: Long,
++        files: CiphertextFiles,
++    ): List<LocalDmEnvelope> {
++        val self = contexts.get() ?: return emptyList()
++        val nowE = expiry.nowSeconds()
++        if (grantExpiry <= nowE || scopes.size != 3) return emptyList()
++        val ready = ArrayList<List<Any>>()
++        val offered = database.transaction { tx ->
++            val candidates = ArrayList<ByteArray>()
++            for (scope in scopes) {
++                tx.sql.query(
++                    "SELECT o.object_id FROM media_upload u JOIN media_object o USING(object_id) " +
++                        "JOIN dm_outbound_item i ON i.item_id = o.message_id " +
++                        "WHERE u.namespace_id = ? AND u.deadline_hour > ? AND o.role = 'out' " +
++                        "AND o.state IN ('uploading','uploaded') AND o.view_once = 0 " +
++                        "AND i.state IN ('pending','enqueued','sent','degraded') ORDER BY u.deadline_hour, o.object_id LIMIT 16",
++                    listOf(scope, nowE),
++                ) { candidates += it.blob(0) }
++            }
++            val batch = ArrayList<LocalDmEnvelope>()
++            val blobs = org.ghost.media.store.MediaBlobs(mediaFragments)
++            for (objectId in candidates) {
++                val obj = objects.byId(tx.sql, objectId, nowE) ?: continue
++                val itemId = obj.messageId ?: continue
++                val upload = objects.upload(tx.sql, objectId, nowE) ?: continue
++                val contact = contacts.contact(tx.sql, obj.destId) ?: continue
++                if (contact.trust != ContactStore.Trust.VERIFIED) continue
++                val card = material.card(contact) ?: continue
++                val namespaces = try { material.namespaces(card) } finally { card.fill(0) } ?: continue
++                if (!upload.namespaceId.contentEquals(namespaces.media) ||
++                    scopes.none { it.contentEquals(namespaces.inbox) } ||
++                    scopes.none { it.contentEquals(namespaces.bundle) }
++                ) continue
++                val count = MediaLimits.blobsOf(obj.classCode)
++                // One additional slot and room for the encrypted descriptor. The frame limit is
++                // an upper bound on the bytes charged per object by the mesh grant.
++                if ((count + 1L) > grantObjects || (count + 1L) * 68 * 1024 > grantBytes) continue
++                val fragments = mediaFragments.fragments(tx.sql, objectId, nowE)
++                if (fragments.size != count) continue
++                val missing = fragments.map { fragment ->
++                    fragment to OperationId(opIds.of(objectId, fragment.ordinal, upload.retryGen, 0))
++                }.filter { (_, operationId) -> operationId !in inCustody }
++                if (missing.isEmpty()) {
++                    if (messages.item(tx.sql, itemId)?.state == MessageStore.ITEM_PENDING) {
++                        ready += listOf(contact.contactId, itemId, upload.ttlSeconds, upload.deadlineHour, obj.keyEnv ?: continue)
++                    }
++                    continue
++                }
++                for ((fragment, operationId) in missing.take(FORWARD_BATCH - batch.size)) {
++                    val blob = blobs.byHash(tx.sql, fragment.blobHash) ?: continue
++                    val bytes = try { files.read(blob.fileName) } catch (_: CiphertextFilesException) { continue }
++                    if (!MessageDigest.isEqual(MessageDigest.getInstance("SHA-256").digest(bytes), fragment.blobHash)) continue
++                    batch += LocalDmEnvelope(
++                        operationId, NamespaceId(namespaces.media), bytes, minOf(grantExpiry, upload.deadlineHour),
++                    )
++                }
++                if (batch.size == FORWARD_BATCH) break
++            }
++            batch
++        }
++        sendReadyDescriptors(self, ready)
++        return offered
++    }
++
+     private fun sendReadyDescriptors(self: SelfContext?, ready: List<List<Any>>) {
+         for (item in ready) {
+             // F-S5-17: any flush failure (a transient, a closed context, a missing session) queues
+@@ -864,6 +942,7 @@
+         private const val CAPTION_MAX_BYTES: Int = 1_024
+         private val EMPTY: ByteArray = ByteArray(0)
+         private const val FEED_BATCH: Int = 64
++        private const val FORWARD_BATCH: Int = 8
+         private const val OUTCOME_BATCH: Int = 64
+         private const val DEADLINE_BATCH: Int = 64
+         const val STATE_FAILED: String = "failed"
+diff --git a/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/MessagingRuntime.kt b/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/MessagingRuntime.kt
+--- a/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/MessagingRuntime.kt
++++ b/ghost/android/messaging/src/main/kotlin/org/ghost/messaging/engine/MessagingRuntime.kt
+@@ -550,6 +550,21 @@
+         }
+     }
+ 
++    fun localForwardMedia(
++        scopes: List<ByteArray>,
++        custodyIds: List<ByteArray>,
++        grantExpiry: Long,
++        grantBytes: Long,
++        grantObjects: Long,
++    ): List<LocalDmEnvelope> {
++        val files = mediaPipeline?.files ?: return emptyList()
++        val inCustody = custodyIds.mapTo(HashSet()) { org.ghost.sync.api.OperationId(it) }
++        return actor.call {
++            mediaSupport?.stepsForPass()?.forwardBatch(scopes, inCustody, grantExpiry, grantBytes, grantObjects, files)
++                .orEmpty()
++        }
++    }
++
+     /** Enqueues a gateway object through the ordinary Tor outbox; insufficient replicas or funding fail closed. */
+     fun depositGateway(namespace: org.ghost.sync.api.NamespaceId, ciphertext: ByteArray, expiryEpochSeconds: Long): Boolean {
+         require(ciphertext.size in org.ghost.sync.api.Buckets.SIZES && expiryEpochSeconds > 0)
+@@ -574,7 +589,7 @@
+ 
+     /** Typed durable outcome for a local ACK, bound to the exact mesh object identity. */
+     fun depositLocalOutcome(namespace: org.ghost.sync.api.NamespaceId, ciphertext: ByteArray, expiryEpochSeconds: Long,
+-        localObjectId: ByteArray, direct: Boolean = false): org.ghost.sync.api.LocalDepositOutcome {
++        localObjectId: ByteArray, direct: Boolean = false, forwarded: Boolean = false): org.ghost.sync.api.LocalDepositOutcome {
+         val storageExpiry = if (direct) actor.call {
+             val own = contexts.get() ?: return@call null
+             val at = clock.nowEpochSeconds()
+@@ -587,11 +602,31 @@
+             } else if (scope.contentEquals(own.card.bundleNamespace)) expiryEpochSeconds else null
+         } ?: return org.ghost.sync.api.LocalDepositOutcome.REFUSED else expiryEpochSeconds
+         val outcome = stores.inbox.depositLocalOutcome(namespace, ciphertext, storageExpiry, localObjectId)
+-        if (outcome != org.ghost.sync.api.LocalDepositOutcome.REFUSED ||
+-            !retainedLocalMedia(namespace, ciphertext, localObjectId)
+-        ) return outcome
+-        return org.ghost.sync.api.LocalDepositOutcome.EXISTING_IDENTICAL
+-    }
++        if (outcome != org.ghost.sync.api.LocalDepositOutcome.REFUSED) return outcome
++        val retained = retainedLocalMedia(namespace, ciphertext, localObjectId) ||
++            (forwarded && retainedForwardInbox(namespace, ciphertext, localObjectId))
++        return if (retained) org.ghost.sync.api.LocalDepositOutcome.EXISTING_IDENTICAL else outcome
++    }
++
++    /**
++     * For the final hop of an authenticated media forward grant, the immutable inbox ID and
++     * digest still attest to transport admission when DM has already consumed the descriptor.
++     * This is a delivery-at-transport acknowledgement, independent of successful decryption.
++     */
++    fun retainedForwardInbox(namespace: org.ghost.sync.api.NamespaceId, ciphertext: ByteArray, localObjectId: ByteArray): Boolean =
++        actor.call {
++            val own = contexts.get() ?: return@call false
++            if (!own.inboxNamespace.contentEquals(namespace.toByteArray())) return@call false
++            database.transaction { tx ->
++                val hash = java.security.MessageDigest.getInstance("SHA-256").digest(ciphertext)
++                var match = false
++                tx.sql.query(
++                    "SELECT 1 FROM inbox_blob WHERE namespace_id = ? AND blob_hash = ? AND local_object_id = ? AND state = 'done'",
++                    listOf(namespace.toByteArray(), hash, localObjectId),
++                ) { match = true }
++                match
++            }
++        }
+ 
+     /** A retry can prove media custody after INGEST removes the inbox ciphertext. */
+     fun retainedLocalMedia(namespace: org.ghost.sync.api.NamespaceId, ciphertext: ByteArray, localObjectId: ByteArray): Boolean {
+diff --git a/ghost/android/messaging/src/test/kotlin/org/ghost/messaging/MediaStepsTest.kt b/ghost/android/messaging/src/test/kotlin/org/ghost/messaging/MediaStepsTest.kt
+--- a/ghost/android/messaging/src/test/kotlin/org/ghost/messaging/MediaStepsTest.kt
++++ b/ghost/android/messaging/src/test/kotlin/org/ghost/messaging/MediaStepsTest.kt
+@@ -219,6 +219,39 @@
+     }
+ 
+     @Test
++    fun forwardRequiresGrantForTheWholeContactAndEveryFragmentInOneCustodySet() {
++        OwnerWorld().use { world ->
++            val fx = seed(world)
++            world.sql.exec("UPDATE dm_contact SET trust_state='verified' WHERE contact_id=?", listOf(fx.contactId))
++            val objectId = commitObject(world, fx)
++            val card = world.crypto.ownCard(0)!!.card
++            val scopes = ContactMaterial(world.crypto, world.contexts).namespaces(card)!!
++            val correct = listOf(scopes.inbox, scopes.bundle, fx.mediaNs)
++            val receipts = linkedSetOf<org.ghost.sync.api.OperationId>()
++            fun offer(grantScopes: List<ByteArray> = correct, grantBytes: Long = 2L * 1024 * 1024) =
++                fx.steps.forwardBatch(grantScopes, receipts, now + hour, grantBytes, 50L, fx.files)
++            assertTrue(offer(listOf(scopes.inbox, fx.mediaNs)).isEmpty())
++            assertTrue(offer(listOf(scopes.inbox, ByteArray(32), fx.mediaNs)).isEmpty())
++            assertTrue(offer(grantBytes = 65_536L).isEmpty())
++            repeat(2) {
++                val batch = offer()
++                assertEquals(8, batch.size)
++                assertTrue(batch.all { it.namespace.toByteArray().contentEquals(fx.mediaNs) })
++                assertTrue(receipts.addAll(batch.map { it.operationId }))
++            }
++            val manifestOrLast = offer().single()
++            assertEquals(0L, count(world.sql, "SELECT count(*) FROM dm_pending_send"))
++            assertEquals(17, receipts.size + 1)
++            receipts += manifestOrLast.operationId
++            assertTrue(offer().isEmpty())
++            assertTrue(offer().isEmpty())
++            assertEquals(1L, count(world.sql, "SELECT count(*) FROM dm_pending_send"))
++            assertEquals("uploading", world.sql.queryString("SELECT state FROM media_object WHERE object_id=?", listOf(objectId)))
++            assertEquals("queued", world.sql.queryString("SELECT state FROM dm_message WHERE kind=5"))
++        }
++    }
++
++    @Test
+     fun commitRegistersMcWritesTheRowsAndClearsOnlyMcOrphan() {
+         OwnerWorld().use { world ->
+             val fx = seed(world)
+diff --git a/ghost/android/mesh-store/src/main/kotlin/org/ghost/mesh/store/MeshStore.kt b/ghost/android/mesh-store/src/main/kotlin/org/ghost/mesh/store/MeshStore.kt
+--- a/ghost/android/mesh-store/src/main/kotlin/org/ghost/mesh/store/MeshStore.kt
++++ b/ghost/android/mesh-store/src/main/kotlin/org/ghost/mesh/store/MeshStore.kt
+@@ -434,6 +434,7 @@
+         sql.transaction {
+             var existing = false
+             var identical = false
++            var eligibleForNewOuter = false
+             sql.query("SELECT issuer_role, recipient_role, revoked_epoch FROM mesh_grant_revocation WHERE grant_id = ?1",
+                 listOf(record.grantId)) { r ->
+                 existing = true
+@@ -474,7 +475,7 @@
+         enqueueOutcome(sql, value, now) == EnqueueOutcome.COMMITTED
+ 
+     /** Atomic live-copy decision; expiry and unavailable forwarding refuse without throwing. */
+-    fun enqueueOutcome(sql: SqlExecutor, value: QueuedObject, now: Long): EnqueueOutcome {
++    fun enqueueOutcome(sql: SqlExecutor, value: QueuedObject, now: Long, allowNewOuter: Boolean = false): EnqueueOutcome {
+         require(now >= 0)
+         if (value.expiry <= now) return EnqueueOutcome.REFUSED
+         return sql.transaction {
+@@ -487,21 +488,35 @@
+             if (delivered) return@transaction EnqueueOutcome.REFUSED
+             var existing = false
+             var identical = false
++            var eligibleForNewOuter = false
+             sql.query("SELECT outer_id, grant_id, recipient_scope, ciphertext, hop_count, origin_proof, hop_proof, " +
+                 "inner_expiry_seconds, state, origin_device FROM mesh_queue WHERE inner_id = ?",
+                 listOf(value.innerId)) { r ->
+                 existing = true
+-                require(MessageDigest.isEqual(r.blob(0), value.outerId) && MessageDigest.isEqual(r.blob(1), value.grantId) &&
++                val immutable = MessageDigest.isEqual(r.blob(1), value.grantId) &&
+                     MessageDigest.isEqual(r.blob(2), value.recipientScope) && MessageDigest.isEqual(r.blob(3), value.ciphertext) &&
+-                    r.long(4) == value.hopCount.toLong()) { "inner id was reused for another object" }
++                    r.long(4) == value.hopCount.toLong() && r.long(7) == value.expiry
+                 val storedOrigin = if (r.isNull(9)) null else r.blob(9)
+                 val sameOrigin = (storedOrigin == null && value.originDevice == null) ||
+                     (storedOrigin != null && value.originDevice != null && MessageDigest.isEqual(storedOrigin, value.originDevice))
++                if (!immutable || (allowNewOuter && (storedOrigin == null || value.originDevice == null)) ||
++                    (!allowNewOuter && !MessageDigest.isEqual(r.blob(0), value.outerId))) {
++                    if (!allowNewOuter) require(MessageDigest.isEqual(r.blob(0), value.outerId) && immutable) {
++                        "inner id was reused for another object"
++                    }
++                    return@query
++                }
++                val freshOuter = !MessageDigest.isEqual(r.blob(0), value.outerId)
++                val activeState = r.string(8) in setOf("queued", "custody")
++                val sameOriginProof = MessageDigest.isEqual(r.blob(5), value.originProof)
++                eligibleForNewOuter = freshOuter && activeState && sameOrigin && sameOriginProof
+                 identical = MessageDigest.isEqual(r.blob(5), value.originProof) &&
+-                    MessageDigest.isEqual(r.blob(6), value.hopProof) && r.long(7) == value.expiry && sameOrigin &&
+-                    r.string(8) in setOf("queued", "custody")
+-            }
+-            if (existing) return@transaction if (identical) EnqueueOutcome.EXISTING_IDENTICAL else EnqueueOutcome.REFUSED
++                    (MessageDigest.isEqual(r.blob(6), value.hopProof) || (allowNewOuter && freshOuter)) &&
++                    r.long(7) == value.expiry && sameOrigin && activeState
++            }
++            if (existing) return@transaction if (identical || (allowNewOuter && eligibleForNewOuter)) {
++                EnqueueOutcome.EXISTING_IDENTICAL
++            } else EnqueueOutcome.REFUSED
+             sql.execUpdate("INSERT INTO mesh_queue(inner_id, outer_id, grant_id, recipient_scope, ciphertext, " +
+                 "inner_expiry_seconds, hop_count, origin_proof, hop_proof, state, attempt_counter, next_retry_seconds, origin_device) " +
+                 "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'queued', 0, ?10, ?11)",
+@@ -526,6 +541,69 @@
+         val originDevice: ByteArray,
+         val transcriptHash: ByteArray,
+     )
++
++    /** Records a verified origin custody receipt against the current outgoing hop only. */
++    fun recordOriginCustody(sql: SqlExecutor, receipt: Receipt, grantId: ByteArray,
++        originDevice: ByteArray): Boolean {
++        require(receipt.kind == Receipt.Kind.CUSTODY && grantId.size == 16 && originDevice.size == 32)
++        return sql.transaction {
++            val valid = sql.queryLong(
++                "SELECT 1 FROM mesh_delivery_attempt a JOIN mesh_delivery_counter c ON c.inner_id = a.inner_id " +
++                    "AND c.peer_device = a.peer_device AND c.direction = 'out' " +
++                    "JOIN mesh_grant g ON g.grant_id = a.grant_id " +
++                    "JOIN mesh_copy_slot s ON s.inner_id = a.inner_id AND s.peer_device = a.peer_device " +
++                    "AND s.grant_id = a.grant_id " +
++                    "WHERE a.inner_id = ?1 AND a.peer_device = ?2 AND a.direction = 'out' AND a.attempt_nonce = ?3 " +
++                    "AND a.grant_id = ?4 AND a.origin_device = ?5 AND a.transcript_hash = ?6 " +
++                    "AND a.counter = c.counter AND c.current_outer_id = a.outer_id AND c.terminal_expiry_seconds IS NULL " +
++                    "AND g.operation = 'forward' AND g.revoked = 0 AND g.issued_at_seconds <= ?7 AND g.expiry_seconds >= ?7 " +
++                    "AND s.expiry_seconds >= ?7 AND ?7 >= g.issued_at_seconds",
++                listOf(receipt.innerId, receipt.deviceId, receipt.outerId, grantId, originDevice, receipt.transcriptHash, receipt.commitSeconds),
++            ) == 1L
++            if (!valid) return@transaction false
++            val existing = sql.queryLong(
++                "SELECT 1 FROM mesh_receipt WHERE inner_id = ?1 AND kind = 'custody' AND device_id = ?2 AND outer_id = ?3",
++                listOf(receipt.innerId, receipt.deviceId, receipt.outerId),
++            )
++            if (existing != null) {
++                var same = false
++                sql.query("SELECT transcript_hash, signature, commit_seconds FROM mesh_receipt " +
++                    "WHERE inner_id = ?1 AND kind = 'custody' AND device_id = ?2 AND outer_id = ?3",
++                    listOf(receipt.innerId, receipt.deviceId, receipt.outerId)) { r ->
++                    same = MessageDigest.isEqual(r.blob(0), receipt.transcriptHash) &&
++                        MessageDigest.isEqual(r.blob(1), receipt.signature) && r.long(2) == receipt.commitSeconds
++                }
++                return@transaction same
++            }
++            insertReceipt(sql, receipt)
++            true
++        }
++    }
++
++    /** Returns bounded origin-custody objects accepted by this exact live peer/grant/origin route. */
++    fun originCustodyIds(sql: SqlExecutor, peerDevice: ByteArray, grantId: ByteArray,
++        originDevice: ByteArray, now: Long): List<ByteArray> {
++        require(peerDevice.size == 32 && grantId.size == 16 && originDevice.size == 32 && now >= 0)
++        val limit = (sql.queryLong("SELECT objects_total FROM mesh_grant WHERE grant_id = ?1 AND operation = 'forward' " +
++            "AND revoked = 0 AND issued_at_seconds <= ?2 AND expiry_seconds >= ?2", listOf(grantId, now)) ?: 0L)
++            .coerceIn(0, 4096).toInt()
++        if (limit == 0) return emptyList()
++        val out = ArrayList<ByteArray>()
++            sql.query("SELECT DISTINCT r.inner_id FROM mesh_receipt r " +
++            "JOIN mesh_delivery_attempt a ON a.inner_id = r.inner_id AND a.peer_device = r.device_id " +
++            "AND a.direction = 'out' AND a.attempt_nonce = r.outer_id " +
++            "JOIN mesh_delivery_counter c ON c.inner_id = a.inner_id AND c.peer_device = a.peer_device AND c.direction = 'out' " +
++            "JOIN mesh_copy_slot s ON s.inner_id = a.inner_id AND s.peer_device = a.peer_device AND s.grant_id = a.grant_id " +
++                "JOIN mesh_grant g ON g.grant_id = a.grant_id " +
++                "WHERE r.kind = 'custody' AND r.device_id = ?1 AND a.grant_id = ?2 AND a.origin_device = ?3 " +
++            "AND a.counter = c.counter AND c.current_outer_id = a.outer_id AND c.terminal_expiry_seconds IS NULL " +
++                "AND g.operation = 'forward' AND g.revoked = 0 AND g.issued_at_seconds <= ?4 " +
++                "AND g.expiry_seconds >= ?4 AND r.commit_seconds >= g.issued_at_seconds " +
++                "AND r.commit_seconds <= g.expiry_seconds AND s.expiry_seconds >= ?4 " +
++                "AND r.commit_seconds <= ?4 ORDER BY r.inner_id LIMIT ?5",
++            listOf(peerDevice, grantId, originDevice, now, limit)) { out += it.blob(0) }
++        return out
++    }
+ 
+     private fun storedDeliveryCounter(sql: SqlExecutor, innerId: ByteArray, peerDevice: ByteArray,
+         direction: String): StoredDeliveryCounter? {
+@@ -690,21 +768,25 @@
+     }
+ 
+     /** Read-only final check for relay Custody: policy, exact live grant and the complete queue row. */
+-    fun custodyAdmissionCurrent(sql: SqlExecutor, value: QueuedObject, now: Long): Boolean {
++    fun custodyAdmissionCurrent(sql: SqlExecutor, value: QueuedObject, now: Long,
++        allowNewOuter: Boolean = false): Boolean {
+         require(now >= 0)
+         if (!mayForward(sql) || value.expiry <= now) return false
+         var valid = false
+-        sql.query("SELECT q.recipient_scope, q.ciphertext, q.inner_expiry_seconds, q.hop_count, " +
++        sql.query("SELECT q.outer_id, q.grant_id, q.recipient_scope, q.ciphertext, q.inner_expiry_seconds, q.hop_count, " +
+             "q.origin_proof, q.hop_proof, q.origin_device FROM mesh_queue q JOIN mesh_grant g ON g.grant_id = q.grant_id " +
+-            "WHERE q.inner_id = ?1 AND q.outer_id = ?2 AND q.grant_id = ?3 AND q.state IN ('queued', 'custody') " +
++            "WHERE q.inner_id = ?1 AND q.state IN ('queued', 'custody') " +
+             "AND g.revoked = 0 AND g.issued_at_seconds <= ?4 AND g.expiry_seconds >= ?4",
+             listOf(value.innerId, value.outerId, value.grantId, now)) { r ->
+-            val sameOrigin = (r.isNull(6) && value.originDevice == null) || (!r.isNull(6) && value.originDevice != null &&
+-                MessageDigest.isEqual(r.blob(6), value.originDevice))
+-            valid = MessageDigest.isEqual(r.blob(0), value.recipientScope) &&
+-                MessageDigest.isEqual(r.blob(1), value.ciphertext) && r.long(2) == value.expiry &&
+-                r.long(3) == value.hopCount.toLong() && MessageDigest.isEqual(r.blob(4), value.originProof) &&
+-                MessageDigest.isEqual(r.blob(5), value.hopProof) && sameOrigin
++            val sameOrigin = !r.isNull(8) && value.originDevice != null && MessageDigest.isEqual(r.blob(8), value.originDevice)
++            val immutable = MessageDigest.isEqual(r.blob(1), value.grantId) &&
++                MessageDigest.isEqual(r.blob(2), value.recipientScope) && MessageDigest.isEqual(r.blob(3), value.ciphertext) &&
++                r.long(4) == value.expiry && r.long(5) == value.hopCount.toLong() &&
++                MessageDigest.isEqual(r.blob(6), value.originProof)
++                val freshOuter = !MessageDigest.isEqual(r.blob(0), value.outerId)
++            valid = immutable && sameOrigin &&
++                ((allowNewOuter && freshOuter) ||
++                    (MessageDigest.isEqual(r.blob(0), value.outerId) && MessageDigest.isEqual(r.blob(7), value.hopProof)))
+         }
+         return valid
+     }
+diff --git a/ghost/android/mesh-store/src/test/kotlin/org/ghost/mesh/store/MeshStoreTest.kt b/ghost/android/mesh-store/src/test/kotlin/org/ghost/mesh/store/MeshStoreTest.kt
+--- a/ghost/android/mesh-store/src/test/kotlin/org/ghost/mesh/store/MeshStoreTest.kt
++++ b/ghost/android/mesh-store/src/test/kotlin/org/ghost/mesh/store/MeshStoreTest.kt
+@@ -136,6 +136,49 @@
+                 lastWallSeconds = 101, clockTrusted = true), 101))
+             assertEquals(EnqueueOutcome.REFUSED, store.enqueueOutcome(db, original, 101))
+             assertFalse(store.enqueue(db, original, 101))
++        }
++    }
++
++    @Test
++    fun authenticatedForwardRetryAllowsFreshOuterWithoutChangingDurableRow() {
++        world().use { db ->
++            ready(db)
++            val store = MeshStore()
++            val authenticated = QueuedObject(inner, outer, grantId, ByteArray(32) { 20 },
++                ByteArray(65_536) { 13 }, 900, 1, ByteArray(64) { 14 }, ByteArray(64) { 15 }, peer)
++            assertEquals(EnqueueOutcome.COMMITTED, store.enqueueOutcome(db, authenticated, 100))
++            val restartedStore = MeshStore()
++            val retry = QueuedObject(inner, ByteArray(16) { 66 }, grantId, ByteArray(32) { 20 },
++                ByteArray(65_536) { 13 }, 900, 1, ByteArray(64) { 14 }, ByteArray(64) { 77 }, peer)
++            assertEquals(EnqueueOutcome.EXISTING_IDENTICAL, restartedStore.enqueueOutcome(db, retry, 100, allowNewOuter = true))
++            assertTrue(restartedStore.custodyAdmissionCurrent(db, retry, 100, allowNewOuter = true))
++            assertFalse(restartedStore.custodyAdmissionCurrent(db, retry, 100))
++            assertEquals(EnqueueOutcome.REFUSED, restartedStore.enqueueOutcome(db,
++                QueuedObject(inner, outer, grantId, retry.recipientScope, retry.ciphertext, retry.expiry,
++                    retry.hopCount, retry.originProof, retry.hopProof, retry.originDevice),
++                100, allowNewOuter = true))
++            assertEquals(EnqueueOutcome.REFUSED, restartedStore.enqueueOutcome(db,
++                QueuedObject(inner, retry.outerId, grantId, retry.recipientScope, ByteArray(65_536) { 99 },
++                    900, 1, retry.originProof, retry.hopProof, peer), 100, allowNewOuter = true))
++            assertTrue(db.queryBlob("SELECT outer_id FROM mesh_queue WHERE inner_id = ?", listOf(inner))!!.contentEquals(outer))
++        }
++    }
++
++    @Test
++    fun originCustodyReceiptIsBoundToCurrentPeerGrantAndOrigin() {
++        world().use { db ->
++            ready(db)
++            val store = MeshStore()
++            val nonce = ByteArray(16) { 88 }
++            val transcript = ByteArray(32) { 89 }
++            assertTrue(store.registerDeliveryAttempt(db, inner, peer, grantId, own, outer, nonce, transcript, 900))
++            val receipt = Receipt(inner, Receipt.Kind.CUSTODY, peer, nonce, transcript, ByteArray(64) { 90 }, 200)
++            assertTrue(store.recordOriginCustody(db, receipt, grantId, own))
++            assertTrue(store.recordOriginCustody(db, receipt, grantId, own))
++            assertEquals(listOf(inner.toList()), store.originCustodyIds(db, peer, grantId, own, 200).map { it.toList() })
++            assertFalse(store.recordOriginCustody(db,
++                Receipt(inner, Receipt.Kind.CUSTODY, peer, nonce, ByteArray(32) { 91 }, ByteArray(64) { 90 }, 200), grantId, own))
++            assertTrue(store.originCustodyIds(db, ByteArray(32) { 92 }, grantId, own, 200).isEmpty())
+         }
+     }
+ 
